@@ -24,6 +24,16 @@ omitted option observes all processes where the probe supports it.
 .TP
 .BI \-\-dur " seconds"
 Stop after the given duration.  Otherwise stop with SIGINT or SIGTERM.
+.TP
+.BI \-\-jsonl " path"
+Also write every table row as one JSON object, keyed by
+.I table
+(faults, pgcache_fill, syscall_io, odirect, block, readahead, pages),
+with the device as major:minor and byte counts unscaled, between a
+.I meta
+header carrying the CLOCK_MONOTONIC start time and an
+.I end
+trailer.
 .SH OUTPUT
 Page-cache insertion is a pre-filesystem-submission observation, not proof of
 device completion.  O_DIRECT bypasses the page cache.  Block request records

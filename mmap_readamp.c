@@ -11,6 +11,7 @@
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 #include <dirent.h>
+#include <time.h>
 #include "mmap_readamp.skel.h"
 
 struct file_key {
@@ -125,9 +126,22 @@ int main(int argc, char **argv)
 {
     int dur = 0;
     unsigned int pid = 0;
+    const char *jsonl = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--pid") && i + 1 < argc) pid = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dur") && i + 1 < argc) dur = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--jsonl") && i + 1 < argc) jsonl = argv[++i];
+        else {
+            fprintf(stderr, "usage: %s [--pid TGID] [--dur SECONDS] [--jsonl PATH]\n", argv[0]);
+            return 2;
+        }
+    }
+    // Machine-readable copy of every table below, one object per row, keyed by
+    // "table"; dev is major:minor so a reader can join it with stat(2).
+    FILE *jf = NULL;
+    if (jsonl) {
+        jf = fopen(jsonl, "w");
+        if (!jf) { perror(jsonl); return 1; }
     }
 
     struct mmap_readamp_bpf *skel = mmap_readamp_bpf__open();
@@ -140,6 +154,14 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGALRM, on_sig);
     fprintf(stderr, "tracing filemap_fault demand faults%s%u ... Ctrl-C to stop\n",
             pid ? " for pid " : " (all pids)", pid);
+    if (jf) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        fprintf(jf, "{\"type\":\"meta\",\"tool\":\"mmap_readamp\",\"clock\":\"CLOCK_MONOTONIC\","
+                    "\"start_ns\":%llu,\"target_tgid\":%u,\"page_bytes\":4096}\n",
+                (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec, pid);
+        fflush(jf);
+    }
     if (dur) alarm(dur);
     while (!stop) pause();
 
@@ -168,6 +190,12 @@ int main(int argc, char **argv)
             printf("%-8u %-22s %12llu %12llu %12llu %12.2f %12.2f %9llu\n",
                    nk.tgid, di, v.completed_faults, v.minor_faults, v.major_faults,
                    v.fault_bytes / 1e6, v.major_bytes / 1e6, v.retries);
+            if (jf)
+                fprintf(jf, "{\"table\":\"faults\",\"tgid\":%u,\"dev\":\"%u:%u\",\"ino\":%llu,"
+                            "\"faults\":%llu,\"minor\":%llu,\"major\":%llu,\"fault_bytes\":%llu,"
+                            "\"major_bytes\":%llu,\"retries\":%llu}\n",
+                        nk.tgid, nk.dev >> 20, nk.dev & 0xfffff, nk.ino, v.completed_faults,
+                        v.minor_faults, v.major_faults, v.fault_bytes, v.major_bytes, v.retries);
             any = 1;
         }
         k = nk;
@@ -191,6 +219,10 @@ int main(int argc, char **argv)
             char di[40];
             snprintf(di, sizeof(di), "%u:%llu", pnk.dev, pnk.ino);
             printf("%-16s %14llu %14.2f\n", di, pv.fill_pages, pv.fill_bytes / 1e6);
+            if (jf)
+                fprintf(jf, "{\"table\":\"pgcache_fill\",\"dev\":\"%u:%u\",\"ino\":%llu,"
+                            "\"fill_pages\":%llu,\"fill_bytes\":%llu}\n",
+                        pnk.dev >> 20, pnk.dev & 0xfffff, pnk.ino, pv.fill_pages, pv.fill_bytes);
             pany = 1;
         }
         pk = pnk;
@@ -215,6 +247,11 @@ int main(int argc, char **argv)
             printf("%-16s %3s %12llu %12s %9s %9s %9s\n", di, snk.is_write ? "W" : "R", sv.read_calls,
                    hsize(sv.read_bytes, bb, sizeof(bb)), hsize(sv.min_bytes, bmn, sizeof(bmn)),
                    hsize(avg, bav, sizeof(bav)), hsize(sv.max_bytes, bmx, sizeof(bmx)));
+            if (jf)
+                fprintf(jf, "{\"table\":\"syscall_io\",\"dev\":\"%u:%u\",\"ino\":%llu,\"rw\":\"%s\","
+                            "\"calls\":%llu,\"bytes\":%llu,\"min\":%llu,\"max\":%llu}\n",
+                        snk.dev >> 20, snk.dev & 0xfffff, snk.ino, snk.is_write ? "W" : "R",
+                        sv.read_calls, sv.read_bytes, sv.min_bytes, sv.max_bytes);
             sany = 1;
         }
         sk = snk;
@@ -235,6 +272,10 @@ int main(int argc, char **argv)
             snprintf(di, sizeof(di), "%u:%llu", onk.dev, onk.ino);
             printf("%-16s %14llu %16.2f %12.0f\n", di, ov.dio_calls, ov.dio_bytes / 1e6,
                    ov.dio_calls ? (double)ov.dio_bytes / ov.dio_calls : 0.0);
+            if (jf)
+                fprintf(jf, "{\"table\":\"odirect\",\"dev\":\"%u:%u\",\"ino\":%llu,"
+                            "\"dio_calls\":%llu,\"dio_bytes\":%llu}\n",
+                        onk.dev >> 20, onk.dev & 0xfffff, onk.ino, ov.dio_calls, ov.dio_bytes);
             oany = 1;
         }
         ok = onk;
@@ -286,6 +327,17 @@ int main(int argc, char **argv)
                 printf("%s%c=%llu ", hl[i], m, bv.hist[i]);
             }
             printf("  [I=IU O=opt_io M=MDTS]\n");
+            if (jf) {
+                fprintf(jf, "{\"table\":\"block\",\"dev\":\"%u:%u\",\"rw\":\"%s\",\"ios\":%llu,"
+                            "\"bytes\":%llu,\"min\":%llu,\"max\":%llu,\"iu\":%u,\"iu_floored\":%u,"
+                            "\"opt_io\":%u,\"mdts\":%u,\"iu_bytes\":%llu,\"sub_iu_ios\":%llu,\"hist\":[",
+                        bnk.dev >> 20, bnk.dev & 0xfffff, bnk.is_write ? "W" : "R", bv.read_ios,
+                        bv.read_bytes, bv.min_io, bv.max_io, g.iu, g.floored, g.nows, g.mdts,
+                        bv.iu_bytes, bv.sub_iu_ios);
+                for (int i = 0; i < 12; i++)
+                    fprintf(jf, "%s%llu", i ? "," : "", bv.hist[i]);
+                fprintf(jf, "]}\n");
+            }
             bany = 1;
         }
         bk = bnk;
@@ -312,6 +364,10 @@ int main(int argc, char **argv)
             char di[40];
             snprintf(di, sizeof(di), "%u:%llu", ink.dev, ink.ino);
             printf("%-16s %16.2f %12llu\n", di, iv.ra_prepared_pages * 4096.0 / 1e6, iv.ra_calls);
+            if (jf)
+                fprintf(jf, "{\"table\":\"readahead\",\"dev\":\"%u:%u\",\"ino\":%llu,"
+                            "\"ra_prepared_pages\":%llu,\"ra_calls\":%llu}\n",
+                        ink.dev >> 20, ink.dev & 0xfffff, ink.ino, iv.ra_prepared_pages, iv.ra_calls);
             iany = 1;
         }
         ik = ink;
@@ -353,7 +409,17 @@ int main(int argc, char **argv)
             char di[40];
             snprintf(di, sizeof(di), "%u:%llu", tal[b].dev, tal[b].ino);
             printf("%-16s %14llu %14.2f\n", di, tal[b].pages, tal[b].pages * 4096.0 / 1e6);
+            if (jf)
+                fprintf(jf, "{\"table\":\"pages\",\"dev\":\"%u:%u\",\"ino\":%llu,\"unique_pages\":%llu}\n",
+                        tal[b].dev >> 20, tal[b].dev & 0xfffff, tal[b].ino, tal[b].pages);
         }
+    if (jf) {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        fprintf(jf, "{\"type\":\"end\",\"end_ns\":%llu}\n",
+                (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec);
+        fclose(jf);
+    }
 
     mmap_readamp_bpf__destroy(skel);
     return 0;
