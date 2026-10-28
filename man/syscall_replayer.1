@@ -1,61 +1,107 @@
 .\" SPDX-License-Identifier: Apache-2.0
-.TH SYSCALL_REPLAYER 1 "September 2026" "ebpf-syscall" "User Commands"
+.TH SYSCALL_REPLAYER 1 "October 2026" "ebpf-syscall" "User Commands"
 .SH NAME
-syscall_replayer \- replay IO-related system calls from a JSON capture
+syscall_replayer \- re-issue the file system calls of a syscall_monitor capture
 .SH SYNOPSIS
 .B syscall_replayer
-.RI [ JSON_FILE ]
-.RB [ \-\-paced ]
-.RB [ \-\-serial | \-\-per-process ]
+.I capture.jsonl
+.RI [ options ]
 .SH DESCRIPTION
 .B syscall_replayer
-reads detailed JSON made by
+reads a
+.I syscall-capture-v2
+file written by
 .BR syscall_monitor (1)
-and recreates supported open, mapping, read, write, synchronization, and close
-operations.  It maintains captured-to-replay descriptor mappings and verifies
-operation results where supported.
+and issues the recorded calls again.  Every captured thread group gets a
+worker; the records of one thread group replay in capture order and
+different thread groups run concurrently.  Descriptor numbers are
+mapped from the capture to the replay per thread group: an open maps the
+captured descriptor to the one the replay obtained, dup and fcntl
+duplicates follow, close unmaps, a clone without CLONE_FILES copies the
+parent's table and with CLONE_FILES shares it, and a successful execve
+closes the close-on-exec entries.  Addresses returned by mmap are mapped
+the same way for munmap, madvise and msync.  Descriptors listed as
+inherited in the capture are opened first and positioned.
 .PP
-The default input is
-.IR final_replay.json .
-The default execution mode assigns a worker to each captured process so
-independent producers can issue IO concurrently.
+Replay is read-only unless
+.B \-\-allow-writes
+is given: opens are downgraded to O_RDONLY, shared writable mappings
+become private, and write, truncate, allocate, unlink, rename, mkdir and
+msync records are counted as skipped.
 .SH OPTIONS
 .TP
-.B \-\-paced
-Delay operations relative to a shared monotonic start so their issue times
-follow the captured timestamps.  Without this option, workers run as quickly
-as dependencies allow.
+.BI \-\-map " from=to"
+Rewrite captured paths under
+.I from
+to
+.IR to .
+May be repeated; the first match wins.
 .TP
-.B \-\-per-process
-Use one replay worker per captured process.  This is the default.
+.BI \-\-root " dir"
+Prefix every absolute captured path not matched by
+.B \-\-map
+with
+.IR dir .
+.TP
+.B \-\-allow-writes
+Replay the write-side calls.  Run only against a copy of the captured
+tree.
+.TP
+.B \-\-paced
+Issue each record no earlier than its captured time, measured from the
+capture start.
 .TP
 .B \-\-serial
-Use the legacy single-worker path.  This changes concurrency and is useful for
-controlled comparisons, not for preserving a concurrent workload.
+One worker for every thread group, in file order.  Changes concurrency;
+for controlled comparisons.
+.TP
+.B \-\-per-process
+One worker per thread group (the default).
+.TP
+.B \-\-dry-run
+Parse and count without issuing any call.
+.TP
+.BI \-\-summary " path"
+Write the counters as JSON: records, thread groups, ok, mismatch, failed,
+skipped (no descriptor), skipped (writes), unsupported, parse errors,
+bytes read and expected, elapsed time, and a per-syscall count.
+.TP
+.B \-\-verbose
+Print every replayed record; by default only mismatches and failures
+are printed.
+.SH VERIFICATION
+A read-family call must return the captured byte count and lseek the
+captured position (a
+.I mismatch
+otherwise).  An open, stat, access, dup, fsync or getdents call must
+succeed where the capture succeeded and fail where it failed; a call
+that fails where the capture succeeded is
+.IR failed .
+A record whose descriptor or mapping was never seen (opened before the
+capture, or by a call that failed in the replay) is skipped, as is a
+write under the read-only default.  The exit status is nonzero when any
+mismatch, failure or parse error occurred.
 .SH FIDELITY
-This tool reproduces application-facing calls.  It cannot guarantee the same
-Linux NVMe driver request stream because the page cache, readahead, writeback,
-filesystem, block layer, and scheduler can transform those calls.  When
-device fidelity is
-the claim, capture with
-.BR nvme_tp_monitor (1),
-export with
-.BR "kvio iolog" ,
-and re-record the replay.
-.PP
-The source
-.BR syscall_monitor (1)
-does not hook
-.BR io_uring_enter (2)
-and does not capture SQEs written into a shared io_uring submission ring.  Even
-a generic syscall capture of one enter call could represent many SQEs, and
-SQPOLL may consume more without another system call.  The replayer therefore
-cannot reconstruct an io_uring or NVMe command stream from this input.
+The replay reproduces the application-facing calls, not the device
+traffic: the page cache, readahead, the file system and the block layer
+may transform the same calls differently.  Page faults of memory
+mappings are not in the capture and are not reproduced; a mapping is
+created but not touched.  io_uring submissions, sendfile, splice and
+copy_file_range are counted as unsupported.  When device fidelity is
+the claim, trace the replay with
+.BR nvme_tp_monitor (1)
+and compare the command streams.
 .SH SAFETY
-Replay can create, overwrite, map, and modify files named in the capture.  Run
-only after reviewing the JSON and redirecting paths to disposable storage.
+With
+.B \-\-allow-writes
+the replay creates, truncates, writes, renames and unlinks the files
+named in the capture.  Use
+.B \-\-map
+or
+.B \-\-root
+to direct it at disposable storage.
 .SH SEE ALSO
 .BR syscall_monitor (1),
-.BR iouring_monitor (1),
-.BR kvio (1),
-.BR nvme_tp_monitor (1)
+.BR mmap_readamp (1),
+.BR nvme_tp_monitor (1),
+.BR kvio (1)
