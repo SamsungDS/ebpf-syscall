@@ -3,6 +3,7 @@
 // Attaches the filemap_fault fentry/fexit programs, runs until Ctrl-C (or --dur N), then dumps the
 // per-file fault counters. Read-amp numerator = fault_bytes (faults * 4 KiB); the logical-bytes
 // denominator comes from the workload (fio iolog / the app), reported separately.
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -61,6 +62,80 @@ struct page_key {
 
 static volatile int stop;
 static void on_sig(int s) { (void)s; stop = 1; }
+
+// Walk a map with batched lookups: iterating a large, sparse hash map one
+// get_next_key at a time scans empty buckets on every call, and the
+// 8 M-entry page table took minutes that way. Kernels without
+// BPF_MAP_LOOKUP_BATCH fall back to the key walk.
+static void map_for_each(int fd, size_t ksz, size_t vsz,
+                         void (*cb)(const void *key, const void *val, void *arg), void *arg)
+{
+    enum { N = 4096 };
+    char *keys = malloc(N * ksz), *vals = malloc(N * vsz);
+    unsigned long long in_batch = 0, out_batch = 0;
+    int first = 1, batch_ok = 1;
+    if (!keys || !vals) { free(keys); free(vals); return; }
+    for (;;) {
+        unsigned int count = N;
+        int err = bpf_map_lookup_batch(fd, first ? NULL : &in_batch, &out_batch, keys, vals, &count, NULL);
+        if (err && errno != ENOENT) {
+            if (first) batch_ok = 0;   // not supported here: walk the keys instead
+            break;
+        }
+        for (unsigned int i = 0; i < count; i++) cb(keys + i * ksz, vals + i * vsz, arg);
+        if (err) break;                // ENOENT: that was the last batch
+        in_batch = out_batch;
+        first = 0;
+    }
+    if (!batch_ok) {
+        char *k = keys, *nk = keys + ksz, *v = vals;
+        int have = 0;
+        while (bpf_map_get_next_key(fd, have ? k : NULL, nk) == 0) {
+            if (bpf_map_lookup_elem(fd, nk, v) == 0) cb(nk, v, arg);
+            memcpy(k, nk, ksz);
+            have = 1;
+        }
+    }
+    free(keys);
+    free(vals);
+}
+
+struct fault_dump { FILE *jf; int any; };
+static void dump_fault_row(const void *key, const void *val, void *arg)
+{
+    const struct file_key *nk = key;
+    const struct file_stats *v = val;
+    struct fault_dump *d = arg;
+    char di[40];
+    snprintf(di, sizeof(di), "%u:%llu", nk->dev, nk->ino);
+    printf("%-8u %-22s %12llu %12llu %12llu %12.2f %12.2f %9llu\n",
+           nk->tgid, di, v->completed_faults, v->minor_faults, v->major_faults,
+           v->fault_bytes / 1e6, v->major_bytes / 1e6, v->retries);
+    if (d->jf)
+        fprintf(d->jf, "{\"table\":\"faults\",\"tgid\":%u,\"dev\":\"%u:%u\",\"ino\":%llu,"
+                       "\"faults\":%llu,\"minor\":%llu,\"major\":%llu,\"fault_bytes\":%llu,"
+                       "\"major_bytes\":%llu,\"retries\":%llu}\n",
+                nk->tgid, nk->dev >> 20, nk->dev & 0xfffff, nk->ino, v->completed_faults,
+                v->minor_faults, v->major_faults, v->fault_bytes, v->major_bytes, v->retries);
+    d->any = 1;
+}
+
+enum { PAGE_TALLY = 1 << 18 };
+struct page_tally { unsigned int dev; unsigned long long ino, pages; };
+struct page_dump { struct page_tally *tal; unsigned long long npg; };
+static void tally_page(const void *key, const void *val, void *arg)
+{
+    const struct page_key *gnk = key;
+    struct page_dump *d = arg;
+    (void)val;
+    d->npg++;
+    unsigned long long h = (gnk->ino * 1099511628211ULL) ^ gnk->dev;
+    for (int probe = 0; probe < PAGE_TALLY; probe++) {
+        unsigned int b = (h + probe) & (PAGE_TALLY - 1);
+        if (d->tal[b].pages == 0) { d->tal[b].dev = gnk->dev; d->tal[b].ino = gnk->ino; d->tal[b].pages = 1; break; }
+        if (d->tal[b].dev == gnk->dev && d->tal[b].ino == gnk->ino) { d->tal[b].pages++; break; }
+    }
+}
 
 static unsigned int read_u32_file(const char *path)
 {
@@ -176,30 +251,11 @@ int main(int argc, char **argv)
     }
 
     int fd = bpf_map__fd(skel->maps.file_stats);
-    struct file_key k, nk;
-    struct file_stats v;
-    int first = 1, any = 0;
     printf("\n%-8s %-22s %12s %12s %12s %12s %12s %9s\n",
            "tgid", "dev:inode", "faults", "minor", "major", "fault_MB", "major_MB", "retries");
-    memset(&k, 0xff, sizeof(k));
-    while (bpf_map_get_next_key(fd, first ? NULL : &k, &nk) == 0) {
-        first = 0;
-        if (bpf_map_lookup_elem(fd, &nk, &v) == 0) {
-            char di[40];
-            snprintf(di, sizeof(di), "%u:%llu", nk.dev, nk.ino);
-            printf("%-8u %-22s %12llu %12llu %12llu %12.2f %12.2f %9llu\n",
-                   nk.tgid, di, v.completed_faults, v.minor_faults, v.major_faults,
-                   v.fault_bytes / 1e6, v.major_bytes / 1e6, v.retries);
-            if (jf)
-                fprintf(jf, "{\"table\":\"faults\",\"tgid\":%u,\"dev\":\"%u:%u\",\"ino\":%llu,"
-                            "\"faults\":%llu,\"minor\":%llu,\"major\":%llu,\"fault_bytes\":%llu,"
-                            "\"major_bytes\":%llu,\"retries\":%llu}\n",
-                        nk.tgid, nk.dev >> 20, nk.dev & 0xfffff, nk.ino, v.completed_faults,
-                        v.minor_faults, v.major_faults, v.fault_bytes, v.major_bytes, v.retries);
-            any = 1;
-        }
-        k = nk;
-    }
+    struct fault_dump fdmp = { jf, 0 };
+    map_for_each(fd, sizeof(struct file_key), sizeof(struct file_stats), dump_fault_row, &fdmp);
+    int any = fdmp.any;
     if (!any) printf("(no file-backed demand faults captured)\n");
 
     // ACTUAL storage reads per file (demand + readahead) from mm_filemap_add_to_page_cache.
@@ -380,26 +436,11 @@ int main(int argc, char **argv)
     // you) are smaller; the gap footprint/useful is the scatter tax that a row REPACK removes, and
     // actual/footprint is the cache thrash that more cache removes. Tally per (dev,ino) open-addressed.
     int gfd = bpf_map__fd(skel->maps.pages_seen);
-    struct page_key gk, gnk;
-    unsigned char gv;
-    enum { NT = 1 << 18 };
-    static struct { unsigned int dev; unsigned long long ino, pages; } tal[NT];
-    int gfirst = 1;
-    unsigned long long npg = 0;
-    memset(&gk, 0xff, sizeof(gk));
-    while (bpf_map_get_next_key(gfd, gfirst ? NULL : &gk, &gnk) == 0) {
-        gfirst = 0;
-        if (bpf_map_lookup_elem(gfd, &gnk, &gv) == 0) {
-            npg++;
-            unsigned long long h = (gnk.ino * 1099511628211ULL) ^ gnk.dev;
-            for (int probe = 0; probe < NT; probe++) {
-                unsigned int b = (h + probe) & (NT - 1);
-                if (tal[b].pages == 0) { tal[b].dev = gnk.dev; tal[b].ino = gnk.ino; tal[b].pages = 1; break; }
-                if (tal[b].dev == gnk.dev && tal[b].ino == gnk.ino) { tal[b].pages++; break; }
-            }
-        }
-        gk = gnk;
-    }
+    static struct page_tally tal[PAGE_TALLY];
+    struct page_dump pdmp = { tal, 0 };
+    map_for_each(gfd, sizeof(struct page_key), sizeof(unsigned char), tally_page, &pdmp);
+    unsigned long long npg = pdmp.npg;
+    enum { NT = PAGE_TALLY };
     printf("\n%-16s %14s %16s   (distinct pages x 4KiB = floor AT THE CURRENT LAYOUT,"
            " not the app's useful bytes; a repack shrinks it toward useful)\n",
            "dev:inode", "unique_pages", "footprint_MB");
