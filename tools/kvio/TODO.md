@@ -241,12 +241,22 @@ test, a fixture or a published run record, and never a wording change alone.
 
 ### File-system capture beyond adapters we control
 
-- [ ] Repair the eBPF syscall tracer into a replayable request record:
-  paired enter and exit keyed by task and operation, open, dup, close,
-  fork and exec handle lifetimes, requested and completed bytes, known and
-  unknown offsets, returned metadata and directory enumeration, flags,
-  errors and loss accounting; publish the supported-syscall matrix. Until
-  that gate passes, capture support is adapter-scoped.
+- [x] Repair the eBPF syscall tracer into a replayable request record.
+  `syscall_monitor` now joins entry and exit in the kernel by thread and
+  writes one record per call (schema `syscall-capture-v2`, JSON lines):
+  open, dup, fcntl, close, clone and execve descriptor lifetimes;
+  requested and returned bytes; the file position of a plain read as a
+  known offset; the descriptor's device, inode, type, size and flags;
+  stat, access and getdents records; mmap addresses; clone flags with
+  the child thread group; a loss trailer (ring buffer drops, join
+  misses, table overflow, truncated iovecs). `syscall_replayer` consumes
+  it with per-thread-group workers, descriptor-table inheritance, path
+  remapping and a read-only default; `tests/test_syscall_capture_replay.py`
+  captures and replays a file workload. The supported-syscall matrix is
+  in `syscall_monitor(1)`. Remaining: page faults of memory mappings are
+  not captured (the replay maps but does not touch), io_uring, splice
+  and sendfile are counted but not replayed, and the arm64 number table
+  is compiled but unexercised.
 - [ ] Capture one real CPU application through the in-process adapter (a
   feature store that reads node features off storage is the obvious
   candidate) with reproducible inputs and independent output checks,
