@@ -556,9 +556,10 @@ int main(int argc, char **argv)
 
 	signal(SIGINT, on_sig);
 	signal(SIGTERM, on_sig);
-	if (!opt_quiet)
-		fprintf(stderr, "attached%s%u; recording%s\n", opt_pid ? " to tgid " : "", opt_pid,
-			cap.out ? " to JSON lines" : "");
+	/* the readiness line a wrapper waits for before releasing its workload;
+	 * printed under --quiet as well */
+	fprintf(stderr, "attached%s%u; recording%s\n", opt_pid ? " to tgid " : "", opt_pid,
+		cap.out ? " to JSON lines" : "");
 	fflush(stderr);
 	if (opt_exec) {
 		/* probes are attached: release the workload */

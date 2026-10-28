@@ -70,7 +70,10 @@ Number of events kept in memory for the legacy summary (default 1,000,000).
 The JSON-lines capture is streamed and has no such limit.
 .TP
 .B \-\-quiet
-Print no per-capture summary on standard error.
+Print no per-capture summary on standard error.  The single
+.I attached
+line is still printed when the probes are in place; a wrapper that
+starts the tracer waits for it before releasing the workload.
 .SH RECORD FORMAT
 The capture is schema
 .BR syscall-capture-v2 .
