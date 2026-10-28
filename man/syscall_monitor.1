@@ -1,71 +1,189 @@
 .\" SPDX-License-Identifier: Apache-2.0
-.TH SYSCALL_MONITOR 1 "September 2026" "ebpf-syscall" "User Commands"
+.TH SYSCALL_MONITOR 1 "October 2026" "ebpf-syscall" "User Commands"
 .SH NAME
-syscall_monitor \- capture and summarize filesystem-related system calls
+syscall_monitor \- record file system calls as one joined record per call
 .SH SYNOPSIS
 .B syscall_monitor
 .RI [ options ]
+.RB [ \-\-exec " \-\- " command " [" args... ]]
 .SH DESCRIPTION
 .B syscall_monitor
-uses eBPF tracepoints to observe filesystem and IO system calls.  It can keep
-aggregate statistics or retain detailed events and export the result as JSON
-for later inspection or replay.
+attaches to the
+.I raw_syscalls
+tracepoints and records the file-related system calls of a process tree,
+or of the whole system, as JSON lines that
+.BR syscall_replayer (1)
+can re-issue.  Each call becomes one record: the arguments read when the
+call entered the kernel, the identity of the file behind its descriptor
+at that moment (device, inode, type, size, position and open flags), any
+path argument, and the result read when the call returned.  Entry and
+exit are joined in the kernel by thread, so the record states what the
+application asked for and what it received without any post-processing.
 .PP
-The program normally offers interactive choices.  Use
-.B \-\-duration
-and
-.B \-\-no-prompt
-for an unattended capture.
-.SH OBSERVATION LIMIT
-This tool traces selected read/write and filesystem system calls.  It does not
-hook
-.BR io_uring_enter (2)
-and therefore records no io_uring SQEs or NVMe commands.  Even a generic tracer
-that did hook that call would see only the batching boundary: an application
-can place 64 SQEs in a shared submission ring and submit them with one enter
-call.  With SQPOLL, the kernel poll thread can consume more SQEs without
-another system call while it remains awake.
+The usual invocation starts the workload itself, so that the probes are
+attached before its first call and the capture ends when it exits:
 .PP
-Use
-.BR iouring_monitor (1)
-to observe accepted io_uring read/write intent and its completions.  It does
-not cover
-.BR IORING_OP_URING_CMD .
-Use
-.BR nvme_tp_monitor (1)
-to observe requests built and completed by the Linux NVMe driver.
+.nf
+    sudo syscall_monitor \-\-jsonl-out load.jsonl \-\-exec \-\- python3 load.py
+.fi
 .SH OPTIONS
 .TP
-.BI \-\-max-events " number"
-Limit retained detailed events.  The default is 1,000,000.  The program
-reports events discarded after the buffer reaches this limit.
+.BI \-\-jsonl-out " path"
+Write the replayable capture: one JSON object per line, described under
+RECORD FORMAT.
+.TP
+.BI \-\-exec " \-\- command args..."
+Fork
+.IR command ,
+attach, release it, and record its thread group and every thread group it
+forks until it exits.  The tracer's exit status is the command's.
+.TP
+.BI \-\-pid " tgid"
+Record a running thread group and, unless
+.B \-\-no-follow
+is given, the thread groups it forks from now on.  Descriptors it already
+holds on regular files, directories and block devices are listed in
+.I inherited
+records with their position and flags so a replay can open them first.
+.TP
+.B \-\-no-follow
+Do not follow forked children.
 .TP
 .BI \-\-duration " seconds"
-Stop after the given time instead of waiting for interactive termination.
-.TP
-.B \-\-detailed
-Enable per-event ring-buffer logging.
-.TP
-.B \-\-no-detailed
-Disable per-event logging and retain aggregate information only.
-.TP
-.BI \-\-json-out " path"
-Write JSON to the given path and do not prompt for an export destination.
+Stop after the given time.  Without it the capture runs until Ctrl-C, or
+until the
+.B \-\-exec
+command exits.
 .TP
 .BI \-\-label " name"
-Store a workload label in the JSON metadata.
+Store a workload label in the capture header.
 .TP
-.B \-\-no-prompt
-Skip all interactive prompts and use command-line defaults.
+.BI \-\-json-out " path"
+Also write the legacy summary document (aggregated statistics and a
+.I raw_events
+array under the old field names) that
+.I syscall_visualizer.py
+reads.
 .TP
-.BR \-h , " \-\-help"
-Show usage.
+.BI \-\-max-events " n"
+Number of events kept in memory for the legacy summary (default 1,000,000).
+The JSON-lines capture is streamed and has no such limit.
+.TP
+.B \-\-quiet
+Print no per-capture summary on standard error.
+.SH RECORD FORMAT
+The capture is schema
+.BR syscall-capture-v2 .
+The first line is a
+.I meta
+object: tool commit, architecture, kernel release, boot id, the clock
+(CLOCK_MONOTONIC, the same clock
+.BR nvme_tp_monitor (1)
+stamps), the start time, the target thread group, the command, and the
+page size.  With
+.B \-\-pid
+it is followed by one
+.I inherited
+object per descriptor already open.  Then one
+.I call
+object per completed call, and a final
+.I loss
+object.
+.PP
+A
+.I call
+object always carries
+.IR seq ", " ts_enter_ns ", " ts_exit_ns ", " tgid ", " tid ", " comm ", " nr ", "
+.IR name ", " kind ", " ret " and " errno .
+When the call names a descriptor that was open at entry it also carries
+.IR fd ", " ftype " (reg, dir, chr, blk, fifo, sock, lnk), " dev " (major:minor), "
+.IR ino ", " fpos ", " isize " and " fflags .
+The remaining fields depend on
+.IR kind :
+.TP
+.B rw, rwv
+.IR count " (requested bytes; for the vectored calls the sum of the iovec lengths, with "
+.IR iovcnt " and " iov_truncated "), " offset " and " offset_known .
+A plain read or write on a regular file or block device records the file
+position at entry as its offset, so sequential reads replay as positional
+ones; pread, pwrite and the positional vectored calls record their offset
+argument.
+.TP
+.B open
+.IR path " (the argument), " flags ", " mode ", and when the loader could read it while the descriptor was live, "
+.IR path_resolved " (the opened file as the kernel names it) and, for a relative path, " cwd .
+.TP
+.B path, path2
+.IR path " (and " path2 " for the rename family), " flags ", " mode .
+.TP
+.B fd
+.IR offset " and " flags " (whence) for lseek; " fd2 " for dup2, dup3 and close_range; "
+.IR flags " (command) and " arg " for fcntl; " offset " and " count " for readahead, fadvise64 and fallocate; "
+.IR count " for ftruncate and getdents64."
+.TP
+.B map, mem
+.IR addr " (the mapping address returned by mmap; the argument for munmap, madvise and msync), "
+.IR count " (length), " prot ", " flags " and " offset .
+.TP
+.B proc
+.IR flags " (clone flags) with the child thread group in " ret "; " path " for execve."
+.TP
+.B opaque
+io_uring_enter (count is the submission count), sendfile, splice and
+copy_file_range: recorded for accounting, not replayable.
+.PP
+The
+.I loss
+object reports
+.IR records ", " ringbuf_drops " (ring buffer full), " join_miss " (an exit with no stashed entry: a call that entered before attach, or the child side of a clone), "
+.IR stash_fail " (inflight table full), " iov_truncated " (vectored calls with more than 32 segments), " filtered_calls " and, with "
+.BR \-\-exec ", " command_exit .
+A capture with nonzero
+.I ringbuf_drops
+or
+.I stash_fail
+is incomplete; the tracer exits 3 in that case.
+.SH SUPPORTED SYSTEM CALLS
+.TS
+l l l.
+Family	Calls	Replayed
+read/write	read write pread64 pwrite64 readv writev preadv pwritev preadv2 pwritev2	yes
+open	open openat openat2	yes
+descriptor	close close_range dup dup2 dup3 fcntl lseek fstat fsync fdatasync	yes
+cache hints	readahead fadvise64	yes
+size	ftruncate fallocate	writes
+metadata	stat lstat newfstatat statx access faccessat faccessat2	yes
+directory	getdents64 mkdir mkdirat	yes / writes
+namespace	unlink unlinkat rename renameat renameat2	writes
+mapping	mmap munmap madvise msync	yes (no page faults)
+process	clone clone3 fork vfork execve execveat	descriptor tables
+opaque	io_uring_enter sendfile splice copy_file_range	no
+.TE
+.PP
+The numbers are the x86_64 table; the generic (arm64) table is compiled
+in but has not been exercised on that architecture.
+.SH OBSERVATION LIMIT
+This tool records the system call boundary.  It does not record io_uring
+submission entries (an
+.I io_uring_enter
+record counts them), page faults of memory mappings (use
+.BR mmap_readamp (1)),
+or NVMe commands (use
+.BR nvme_tp_monitor (1)).
+A path argument is read from user memory; when that memory has not been
+touched yet the read is retried at exit.
+.I path_resolved
+is read from
+.I /proc
+while the descriptor is live and can be missing for a descriptor closed
+at once; the record then carries the argument and the working directory.
 .SH PRIVACY
-Detailed output can contain process names, file names, descriptors, offsets,
-sizes, and timing.  It does not copy file payloads, but this metadata can still
-identify users, files, and access patterns.  Review it before sharing.
+The capture contains process names, paths, descriptors, offsets, sizes
+and timing.  It does not copy file payloads, but the metadata can
+identify users, files and access patterns.  Review it before sharing.
 .SH SEE ALSO
 .BR syscall_replayer (1),
+.BR mmap_readamp (1),
 .BR iouring_monitor (1),
 .BR nvme_tp_monitor (1),
 .BR kvio (1)

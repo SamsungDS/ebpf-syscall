@@ -31,6 +31,10 @@ endif
 # Compiler flags
 CFLAGS = -g -O2 -Wall -Wextra
 CFLAGS += -I/usr/include/cjson
+# The capture header names the tool commit so a record can be traced to
+# the code that wrote it.
+EBPF_SYSCALL_COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+CFLAGS += -DEBPF_SYSCALL_COMMIT=\"$(EBPF_SYSCALL_COMMIT)\"
 BPF_CFLAGS = -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH)
 CLANG      = clang
 

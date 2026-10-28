@@ -1,681 +1,499 @@
 //go:build ignore
-
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * syscall_monitor.bpf.c -- one joined record per file-related system call.
+ *
+ * Every tracked call is stashed at raw_syscalls/sys_enter, keyed by the
+ * calling thread, with its arguments, the identity of the file behind
+ * its descriptor (device, inode, type, position, flags at entry) and
+ * any path argument.  raw_syscalls/sys_exit joins the stash with the
+ * result and emits the record.  The record therefore carries what the
+ * application asked for and what the kernel returned, in one line, and
+ * no post-processing has to pair entry and exit events.
+ *
+ * Filtering: when target_tgid is set, only that thread group and (with
+ * follow_children) the thread groups it forks are recorded.  The
+ * tracer's own thread group is always excluded, since it writes the
+ * capture with write(2).
+ *
+ * Loss accounting: every ring buffer reservation failure, join miss,
+ * full inflight map and truncated iovec sum is counted; the loader
+ * writes the counters as the capture's trailer.
+ */
 #include "vmlinux.h"
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
+#include "syscall_table.h"
 
-/*
- * memcpy inside a BPF program is not a libbpf helper; it resolves to a
- * normal C library call, which clang refuses to emit against the BPF
- * target. Historically libbpf headers (and older clang versions) were
- * lenient and allowed the implicit declaration to slip through, but
- * clang 14+ with the BPF target rejects the implicit prototype:
- *
- *   syscall_monitor.bpf.c:159:5: error: call to undeclared library
- *   function 'memcpy' with type 'void *(void *, const void *, unsigned
- *   long)'; ISO C99 and later do not support implicit function
- *   declarations
- *
- * This fails the build on Debian trixie (clang 19, kernel 6.16) even
- * though the code was compiling fine on older toolchains.
- *
- * The compiler provides __builtin_memcpy, which clang happily lowers to
- * the BPF memory moves the verifier already understands. Route every
- * memcpy() in this translation unit through the builtin via a macro
- * shim so the BPF source stays readable and future copies do not have
- * to remember the quirk.
- */
 #ifndef memcpy
 #define memcpy(dst, src, n) __builtin_memcpy((dst), (src), (n))
 #endif
 
-/*
- * PT_REGS_PARM6 is missing in many libbpf versions because
- * the 6th syscall arg doesn't pass through a standard calling
- * convention register on all archs. Define it per-arch if absent.
- */
-#ifndef PT_REGS_PARM6
-  #if defined(__TARGET_ARCH_x86)
-    #define PT_REGS_PARM6(x)       ((__u64)(x)->r9)
-    #define PT_REGS_PARM6_CORE(x)  BPF_CORE_READ((x), r9)
-  #elif defined(__TARGET_ARCH_arm64)
-    #define PT_REGS_PARM6(x)       ((__u64)(x)->regs[5])
-    #define PT_REGS_PARM6_CORE(x)  BPF_CORE_READ((x), regs[5])
-  #elif defined(__TARGET_ARCH_s390)
-    #define PT_REGS_PARM6(x)       ((__u64)(x)->gprs[7])
-    #define PT_REGS_PARM6_CORE(x)  BPF_CORE_READ((x), gprs[7])
-  #elif defined(__TARGET_ARCH_powerpc)
-    #define PT_REGS_PARM6(x)       ((__u64)(x)->gpr[8])
-    #define PT_REGS_PARM6_CORE(x)  BPF_CORE_READ((x), gpr[8])
-  #elif defined(__TARGET_ARCH_riscv)
-    #define PT_REGS_PARM6(x)       ((__u64)(x)->a5)
-    #define PT_REGS_PARM6_CORE(x)  BPF_CORE_READ((x), a5)
-  #elif defined(__TARGET_ARCH_loongarch)
-    #define PT_REGS_PARM6(x)       ((__u64)(x)->regs[9])
-    #define PT_REGS_PARM6_CORE(x)  BPF_CORE_READ((x), regs[9])
-  #else
-    #error "PT_REGS_PARM6: unsupported architecture"
-  #endif
-#endif
+#define MAX_INFLIGHT 16384
+#define MAX_TRACKED 4096
+#define MAX_IOV 32
 
-#define MAX_COMM_LEN 16
-#define MAX_ENTRIES 8192
+#define S_IFMT 00170000
+#define S_IFSOCK 0140000
+#define S_IFLNK 0120000
+#define S_IFREG 0100000
+#define S_IFBLK 0060000
+#define S_IFDIR 0040000
+#define S_IFCHR 0020000
+#define S_IFIFO 0010000
 
-/* file access modes */
-#define O_ACCMODE   00000003
-#define O_RDONLY    00000000
-#define O_WRONLY    00000001
-#define O_RDWR      00000002
+#define CLONE_THREAD 0x00010000
 
-/* file creation and status flags */
-#define O_CREAT     00000100
-#define O_EXCL      00000200
-#define O_NOCTTY    00000400
-#define O_TRUNC     00001000
-#define O_APPEND    00002000
-#define O_NONBLOCK  00004000
-#define O_DSYNC     00010000
-#define FASYNC      00020000
-#define O_DIRECT    00040000
-#define O_LARGEFILE 00100000
-#define O_DIRECTORY 00200000
-#define O_NOFOLLOW  00400000
-#define O_CLOEXEC   02000000
-#define O_SYNC      04000000
-#define O_PATH      010000000
-
-enum io_direction {
-	READ,
-	WRITE,
-	VREAD,
-	VWRITE
-};
-
-// Syscall event structure
-struct syscall_event {
-    u64 timestamp;
-    u32 pid;
-    u32 syscall_nr;
-    u32 fd;
-    u64 size;
-    s64 offset;
-    char comm[MAX_COMM_LEN];
-    char filename[256];
-    u32 open_flags_hex;
-    char open_flags_str[128];
-    enum io_direction ddir;
-    long ret;  /* holds the number of bytes transferred */
-    long error_code;  /* holds the error code returned by the syscall */
-};
-
-// Maps for syscall statistics
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, MAX_ENTRIES);
-    __type(key, u32);
-    __type(value, u64);
-} syscall_sizes SEC(".maps");
+volatile const unsigned int target_tgid = 0;   /* 0 = every thread group */
+volatile const unsigned int self_tgid = 0;     /* the loader; never recorded */
+volatile const bool follow_children = true;
 
 struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, MAX_ENTRIES);
-    __type(key, u32);
-    __type(value, u64);
-} syscall_counts SEC(".maps");
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_INFLIGHT);
+	__type(key, u64);              /* pid_tgid of the calling thread */
+	__type(value, struct call_rec);
+} inflight SEC(".maps");
 
-// Ring buffer for detailed events
 struct {
-    __uint(type, BPF_MAP_TYPE_RINGBUF);
-    __uint(max_entries, 8 * 1024 * 1024);  // 8MB ring buffer (increased from 256KB)
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, MAX_TRACKED);
+	__type(key, u32);              /* tgid */
+	__type(value, u8);
+} tracked SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, u32);
+	__type(value, struct call_rec);
+} scratch SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, SC_CNT_MAX);
+	__type(key, u32);
+	__type(value, u64);
+} counters SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 64 * 1024 * 1024);
 } events SEC(".maps");
 
-// struct used to map the timestamps to pid_tgid
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, MAX_ENTRIES);
-    __type(key, u64);     // pid_tgid
-    __type(value, u64);   // timestamp captured at mmap entry
-} mmap_entry_map SEC(".maps");
-
-
-// Global flag to control detailed logging
-volatile const bool detailed_logging = true;
-volatile const unsigned int sampling_rate = 1;  // Sample 1 out of every N events (1 = capture all)
-
-// enter/exit join: stash read/write-family enter args by TID so sys_exit can attach the bytes the
-// syscall RETURNED. Without this, enter events carry (fd,count,offset) but ret=-1, and the generic
-// sys_exit carries ret but fd=-1/count=1/offset=0 -- the two are never correlated, so neither
-// requested-vs-returned nor per-fd byte accounting is recoverable. This restores a single joined
-// record {fd, offset, requested count, returned bytes} emitted at completion.
-struct io_ctx {
-    u32 syscall_nr;
-    u32 fd;
-    u64 count;   // requested bytes (or iovcnt for readv/writev)
-    u64 offset;  // absolute offset for pread/pwrite, 0 otherwise
-};
-struct {
-    __uint(type, BPF_MAP_TYPE_HASH);
-    __uint(max_entries, MAX_ENTRIES);
-    __type(key, u64);            // bpf_get_current_pid_tgid()
-    __type(value, struct io_ctx);
-} io_inflight SEC(".maps");
-
-static __always_inline void stash_io_enter(u32 syscall_nr, u32 fd, u64 count, u64 offset)
+static __always_inline void count(u32 idx)
 {
-    u64 tid = bpf_get_current_pid_tgid();
-    struct io_ctx c = {};
-    c.syscall_nr = syscall_nr;
-    c.fd = fd;
-    c.count = count;
-    c.offset = offset;
-    bpf_map_update_elem(&io_inflight, &tid, &c, BPF_ANY);
+	u64 *v = bpf_map_lookup_elem(&counters, &idx);
+	if (v)
+		__sync_fetch_and_add(v, 1);
 }
 
-static __always_inline void update_stats(u32 syscall_nr, u64 size)
+static __always_inline bool is_tracked(u32 tgid)
 {
-    u64 *val;
-    u64 init_val = size;
-    u64 count = 1;
-
-    val = bpf_map_lookup_elem(&syscall_sizes, &syscall_nr);
-    if (val) {
-        __sync_fetch_and_add(val, size);
-    } else {
-        bpf_map_update_elem(&syscall_sizes, &syscall_nr, &init_val, BPF_ANY);
-    }
-
-    val = bpf_map_lookup_elem(&syscall_counts, &syscall_nr);
-    if (val) {
-        __sync_fetch_and_add(val, 1);
-    } else {
-        bpf_map_update_elem(&syscall_counts, &syscall_nr, &count, BPF_ANY);
-    }
+	if (tgid == self_tgid)
+		return false;
+	if (target_tgid == 0)
+		return true;
+	if (tgid == target_tgid)
+		return true;
+	return bpf_map_lookup_elem(&tracked, &tgid) != NULL;
 }
 
-static __always_inline void log_event(u32 syscall_nr, u32 fd, u64 size, s64 offset, char filename[256], int open_flags_hex, char  open_flags_str[128], long ret, long error_code)
+static __always_inline int kind_of(long nr)
 {
-    struct syscall_event *event;
-
-    if (!detailed_logging)
-        return;
-
-    // Sampling: only log every Nth event
-    if (sampling_rate > 1) {
-        static __u32 counter = 0;
-        counter++;
-        if (counter % sampling_rate != 0)
-            return;
-    }
-
-    event = bpf_ringbuf_reserve(&events, sizeof(*event), 0);
-    if (!event)
-        return;
-
-    event->timestamp = bpf_ktime_get_ns();
-    event->pid = bpf_get_current_pid_tgid() >> 32;
-    u64 pid_tgid = bpf_get_current_pid_tgid();
-    if (syscall_nr == 9) {   /* mmap */
-        if (filename[0] == '\0') {
-            /*
-             * mmap ENTRY — capture fresh timestamp, save it
-             * in map keyed by pid_tgid for exit to reuse
-             */
-            u64 ts = bpf_ktime_get_ns();
-            event->timestamp = ts;
-            bpf_map_update_elem(&mmap_entry_map, &pid_tgid, &ts, BPF_ANY);
-
-        } else {
-            /*
-             * mmap EXIT — reuse the exact timestamp from entry
-             * so both log records are correlated by (pid_tgid, timestamp)
-             */
-            u64 *saved_ts = bpf_map_lookup_elem(&mmap_entry_map, &pid_tgid);
-            event->timestamp = saved_ts ? *saved_ts : bpf_ktime_get_ns();
-            bpf_map_delete_elem(&mmap_entry_map, &pid_tgid);  // cleanup
-        }
-    } else {
-        // all other syscalls — fresh timestamp
-        event->timestamp = bpf_ktime_get_ns();
-    }
-    event->syscall_nr = syscall_nr;
-    event->fd = fd;
-    event->size = size;
-    event->offset = offset;
-    bpf_get_current_comm(&event->comm, sizeof(event->comm));
-    __builtin_memcpy(event->filename, filename , sizeof(event->filename));
-    event->open_flags_hex = open_flags_hex;
-    __builtin_memcpy(event->open_flags_str, open_flags_str, sizeof(event->open_flags_str));
-    if (syscall_nr == 0 || syscall_nr == 17)
-        event->ddir = READ;
-    else if (syscall_nr == 1 || syscall_nr == 18)
-        event->ddir = WRITE;
-    else if (syscall_nr == 19)
-        event->ddir = VREAD;
-    else if (syscall_nr == 20)
-        event->ddir = VWRITE;
-    event->ret = ret;
-    event->error_code = error_code;
-
-    bpf_ringbuf_submit(event, 0);
+	switch (nr) {
+#define SC_CASE(name, x86, a64, kind) case SC_##name: return kind;
+	SYSCALL_LIST(SC_CASE)
+#undef SC_CASE
+	default:
+		return 0;
+	}
 }
 
-// read syscall tracepoint
-SEC("kprobe/__x64_sys_read")
-int trace_read_entry(struct pt_regs *ctx)
+/* Identity of the file behind fd in the current task: device, inode,
+ * type, size, position and open flags at the time of the call. */
+static __always_inline void fd_identity(int fd, struct call_rec *r)
 {
-    u32 syscall_nr = 0; // read
-    struct pt_regs inner = {};
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-    if (bpf_probe_read_kernel(&inner, sizeof(inner), inner_ptr) < 0)
-        return 0;
+	struct task_struct *task;
+	struct files_struct *files;
+	struct fdtable *fdt;
+	struct file **farr;
+	struct file *f = NULL;
+	struct inode *inode;
+	unsigned int max_fds, imode;
 
-    struct pt_regs *p = &inner;
-    unsigned int fd   = (unsigned int)PT_REGS_PARM1(p);  /* rdi ✓ */
-    size_t       size = (size_t)PT_REGS_PARM3(p);        /* rdx ✓ */
-    /* read has no offset — positional read uses file position */
-
-    update_stats(syscall_nr, size);
-    log_event(syscall_nr, fd, size, 0, "", 0, "", -1,-1);
-
-    return 0;
+	if (fd < 0)
+		return;
+	task = (struct task_struct *)bpf_get_current_task_btf();
+	files = BPF_CORE_READ(task, files);
+	if (!files)
+		return;
+	fdt = BPF_CORE_READ(files, fdt);
+	if (!fdt)
+		return;
+	max_fds = BPF_CORE_READ(fdt, max_fds);
+	if ((unsigned int)fd >= max_fds)
+		return;
+	farr = BPF_CORE_READ(fdt, fd);
+	if (!farr)
+		return;
+	if (bpf_probe_read_kernel(&f, sizeof(f), &farr[fd]) < 0 || !f)
+		return;
+	inode = BPF_CORE_READ(f, f_inode);
+	if (!inode)
+		return;
+	r->ino = BPF_CORE_READ(inode, i_ino);
+	r->dev = BPF_CORE_READ(inode, i_sb, s_dev);
+	r->isize = BPF_CORE_READ(inode, i_size);
+	r->fpos = BPF_CORE_READ(f, f_pos);
+	r->fflags = BPF_CORE_READ(f, f_flags);
+	imode = BPF_CORE_READ(inode, i_mode);
+	switch (imode & S_IFMT) {
+	case S_IFREG: r->ftype = SC_FT_REG; break;
+	case S_IFDIR: r->ftype = SC_FT_DIR; break;
+	case S_IFCHR: r->ftype = SC_FT_CHR; break;
+	case S_IFBLK: r->ftype = SC_FT_BLK; break;
+	case S_IFIFO: r->ftype = SC_FT_FIFO; break;
+	case S_IFSOCK: r->ftype = SC_FT_SOCK; break;
+	case S_IFLNK: r->ftype = SC_FT_LNK; break;
+	default: r->ftype = SC_FT_OTHER; break;
+	}
 }
 
-// write syscall tracepoint
-SEC("kprobe/__x64_sys_write")
-int trace_write_entry(struct pt_regs *ctx)
+/* A path argument may live in a page the task has not touched yet, and
+ * a tracepoint cannot fault it in; the pointer is kept so sys_exit can
+ * read the string again after the kernel has used it. */
+static __always_inline void read_path(char *dst, const char *user, unsigned long long *keep)
 {
-    u32 syscall_nr = 1; // write
-    struct pt_regs inner = {};
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-    if (bpf_probe_read_kernel(&inner, sizeof(inner), inner_ptr) < 0)
-        return 0;
-
-    struct pt_regs *p = &inner;
-    unsigned int fd   = (unsigned int)PT_REGS_PARM1(p);  /* rdi ✓ */
-    size_t       size = (size_t)PT_REGS_PARM3(p);        /* rdx ✓ */
-    /* write has no offset — positional write uses file position */
-
-    update_stats(syscall_nr, size);
-    log_event(syscall_nr, fd, size, 0, "", 0, "", -1, -1);
-
-    return 0;
+	long n = bpf_probe_read_user_str(dst, SC_PATH_MAX, user);
+	if (n < 0)
+		dst[0] = '\0';
+	*keep = (unsigned long long)user;
 }
 
-SEC("kprobe/__x64_sys_open")
-int trace_open_entry(struct pt_regs *ctx)
+/* Sum the lengths of up to MAX_IOV iovecs; mark truncation beyond that. */
+static __always_inline u64 iov_total(const void *iov_user, u32 iovcnt, struct call_rec *r)
 {
-    u32 syscall_nr = 2; // open
+	u64 total = 0;
+	struct iovec iov;
+	u32 i;
 
-    update_stats(syscall_nr, 1);
-    log_event(syscall_nr, -1, 1, 0, "", 0, "", -1, -1);
-
-    return 0;
+	for (i = 0; i < MAX_IOV; i++) {
+		if (i >= iovcnt)
+			break;
+		if (bpf_probe_read_user(&iov, sizeof(iov), (const char *)iov_user + i * sizeof(iov)) < 0)
+			break;
+		total += iov.iov_len;
+	}
+	if (iovcnt > MAX_IOV) {
+		r->iov_truncated = 1;
+		count(SC_CNT_IOV_TRUNC);
+	}
+	return total;
 }
 
-//openat syscall tracepoint
-SEC("tracepoint/syscalls/sys_enter_openat")
-int trace_openat(struct trace_event_raw_sys_enter *ctx)
+SEC("tracepoint/raw_syscalls/sys_enter")
+int sc_enter(struct trace_event_raw_sys_enter *ctx)
 {
-    char filename[256];
-    u32 syscall_nr = 257;
-    int dfd = (int)ctx->args[0];
-    const char *filenameptr = (const char *)ctx->args[1];
-    uint32_t open_flags_hex = (uint32_t)ctx->args[2];
+	u64 pid_tgid = bpf_get_current_pid_tgid();
+	u32 tgid = pid_tgid >> 32;
+	long nr = ctx->id;
+	int kind = kind_of(nr);
+	struct call_rec *r;
+	u32 zero = 0;
+	unsigned long a0 = ctx->args[0], a1 = ctx->args[1], a2 = ctx->args[2];
+	unsigned long a3 = ctx->args[3], a4 = ctx->args[4], a5 = ctx->args[5];
 
-    if (bpf_probe_read_user_str(filename, sizeof(filename), filenameptr) < 0) {
-        bpf_printk("failed to read filename\n");
-        return 0;
-    }
+	if (!kind)
+		return 0;
+	if (!is_tracked(tgid)) {
+		count(SC_CNT_FILTERED);
+		return 0;
+	}
+	r = bpf_map_lookup_elem(&scratch, &zero);
+	if (!r)
+		return 0;
+	__builtin_memset(r, 0, sizeof(*r));
+	r->ts_enter = bpf_ktime_get_ns();
+	r->tgid = tgid;
+	r->tid = (u32)pid_tgid;
+	r->nr = (int)nr;
+	r->kind = kind;
+	r->fd = -1;
+	r->fd2 = -1;
+	r->offset = -1;
+	bpf_get_current_comm(r->comm, sizeof(r->comm));
 
-    char open_flags_str[128] = {0};
+	switch (kind) {
+	case SC_RW:
+		r->fd = (int)a0;
+		r->count = a2;
+		fd_identity(r->fd, r);
+		if (nr == SC_pread64 || nr == SC_pwrite64) {
+			r->offset = (long long)a3;
+			r->offset_known = 1;
+		} else if (r->ftype == SC_FT_REG || r->ftype == SC_FT_BLK) {
+			r->offset = (long long)r->fpos;
+			r->offset_known = 1;
+		}
+		break;
+	case SC_RWV:
+		r->fd = (int)a0;
+		r->iovcnt = (u32)a2;
+		r->count = iov_total((const void *)a1, (u32)a2, r);
+		fd_identity(r->fd, r);
+		if (nr == SC_preadv || nr == SC_pwritev || nr == SC_preadv2 || nr == SC_pwritev2) {
+			/* pos_l/pos_h split on 32-bit; on 64-bit the offset is arg 3 */
+			r->offset = (long long)a3;
+			r->offset_known = 1;
+			if (nr == SC_preadv2 || nr == SC_pwritev2)
+				r->flags = (u32)a5;
+			if (r->offset == -1 && (r->ftype == SC_FT_REG || r->ftype == SC_FT_BLK)) {
+				/* preadv2 with -1 uses and updates the file position */
+				r->offset = (long long)r->fpos;
+			}
+		} else if (r->ftype == SC_FT_REG || r->ftype == SC_FT_BLK) {
+			r->offset = (long long)r->fpos;
+			r->offset_known = 1;
+		}
+		break;
+	case SC_OPEN:
+		if (nr == SC_open) {
+			read_path(r->path, (const char *)a0, &r->upath);
+			r->flags = (u32)a1;
+			r->mode = (u32)a2;
+		} else {
+			r->fd = (int)a0;
+			read_path(r->path, (const char *)a1, &r->upath);
+			r->flags = (u32)a2;
+			r->mode = (u32)a3;
+			fd_identity(r->fd, r);
+		}
+		break;
+	case SC_OPEN2: {
+		struct { u64 flags, mode, resolve; } how = {};
+		r->fd = (int)a0;
+		read_path(r->path, (const char *)a1, &r->upath);
+		bpf_probe_read_user(&how, sizeof(how), (const void *)a2);
+		r->flags = (u32)how.flags;
+		r->mode = (u32)how.mode;
+		r->arg = how.resolve;
+		fd_identity(r->fd, r);
+		break;
+	}
+	case SC_PATH:
+		if (nr == SC_stat || nr == SC_lstat || nr == SC_access ||
+		    nr == SC_unlink || nr == SC_mkdir) {
+			read_path(r->path, (const char *)a0, &r->upath);
+			r->mode = (u32)a1;
+		} else if (nr == SC_statx) {
+			r->fd = (int)a0;
+			read_path(r->path, (const char *)a1, &r->upath);
+			r->flags = (u32)a2;
+			r->mode = (u32)a3;       /* mask */
+			fd_identity(r->fd, r);
+		} else if (nr == SC_newfstatat) {
+			r->fd = (int)a0;
+			read_path(r->path, (const char *)a1, &r->upath);
+			r->flags = (u32)a3;
+			fd_identity(r->fd, r);
+		} else if (nr == SC_unlinkat || nr == SC_mkdirat) {
+			r->fd = (int)a0;
+			read_path(r->path, (const char *)a1, &r->upath);
+			r->flags = (u32)a2;      /* AT_REMOVEDIR or mode */
+			fd_identity(r->fd, r);
+		} else { /* faccessat, faccessat2 */
+			r->fd = (int)a0;
+			read_path(r->path, (const char *)a1, &r->upath);
+			r->mode = (u32)a2;
+			r->flags = (u32)a3;
+			fd_identity(r->fd, r);
+		}
+		break;
+	case SC_PATH2:
+		if (nr == SC_rename) {
+			read_path(r->path, (const char *)a0, &r->upath);
+			read_path(r->path2, (const char *)a1, &r->upath2);
+		} else {
+			r->fd = (int)a0;
+			read_path(r->path, (const char *)a1, &r->upath);
+			r->fd2 = (int)a2;
+			read_path(r->path2, (const char *)a3, &r->upath2);
+			if (nr == SC_renameat2)
+				r->flags = (u32)a4;
+		}
+		break;
+	case SC_FD:
+		r->fd = (int)a0;
+		fd_identity(r->fd, r);
+		if (nr == SC_lseek) {
+			r->offset = (long long)a1;
+			r->offset_known = 1;
+			r->flags = (u32)a2;      /* whence */
+		} else if (nr == SC_dup2 || nr == SC_dup3) {
+			r->fd2 = (int)a1;
+			r->flags = (nr == SC_dup3) ? (u32)a2 : 0;
+		} else if (nr == SC_fcntl) {
+			r->flags = (u32)a1;      /* cmd */
+			r->arg = a2;
+		} else if (nr == SC_ftruncate) {
+			r->count = a1;
+		} else if (nr == SC_fallocate) {
+			r->arg = a1;             /* mode */
+			r->offset = (long long)a2;
+			r->offset_known = 1;
+			r->count = a3;
+		} else if (nr == SC_readahead) {
+			r->offset = (long long)a1;
+			r->offset_known = 1;
+			r->count = a2;
+		} else if (nr == SC_fadvise64) {
+			r->offset = (long long)a1;
+			r->offset_known = 1;
+			r->count = a2;
+			r->flags = (u32)a3;      /* advice */
+		} else if (nr == SC_getdents64) {
+			r->count = a2;
+		} else if (nr == SC_close_range) {
+			r->fd2 = (int)a1;
+			r->flags = (u32)a2;
+		}
+		break;
+	case SC_MAP:
+		r->addr = a0;
+		r->count = a1;
+		r->mode = (u32)a2;           /* prot */
+		r->flags = (u32)a3;
+		r->fd = (int)a4;
+		r->offset = (long long)a5;
+		r->offset_known = 1;
+		if (r->fd >= 0)
+			fd_identity(r->fd, r);
+		break;
+	case SC_MEM:
+		r->addr = a0;
+		r->count = a1;
+		if (nr != SC_munmap)
+			r->flags = (u32)a2;      /* advice or msync flags */
+		break;
+	case SC_PROC:
+		if (nr == SC_clone) {
+			r->flags = (u32)a0;
+			r->arg = a0;
+		} else if (nr == SC_clone3) {
+			u64 cflags = 0;
+			bpf_probe_read_user(&cflags, sizeof(cflags), (const void *)a0);
+			r->flags = (u32)cflags;
+			r->arg = cflags;
+		} else if (nr == SC_execve) {
+			read_path(r->path, (const char *)a0, &r->upath);
+		} else if (nr == SC_execveat) {
+			r->fd = (int)a0;
+			read_path(r->path, (const char *)a1, &r->upath);
+			r->flags = (u32)a4;
+			fd_identity(r->fd, r);
+		}
+		break;
+	case SC_OPAQUE:
+		r->fd = (int)a0;
+		fd_identity(r->fd, r);
+		if (nr == SC_io_uring_enter) {
+			r->count = a1;           /* to_submit */
+			r->arg = a2;             /* min_complete */
+			r->flags = (u32)a3;
+		} else if (nr == SC_sendfile) {
+			r->fd2 = (int)a1;
+			r->count = a3;
+		} else if (nr == SC_splice) {
+			r->fd2 = (int)a2;
+			r->count = a4;
+			r->flags = (u32)a5;
+		} else if (nr == SC_copy_file_range) {
+			r->fd2 = (int)a2;
+			r->count = a4;
+			r->flags = (u32)a5;
+		}
+		break;
+	}
 
-    int accmode  = open_flags_hex & O_ACCMODE;
-
-    /*decode the hex flags for file access modes */
-    if (accmode == O_RDONLY) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_RDONLY", NULL, 0);
-    } else if (accmode == O_WRONLY) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_WRONLY", NULL, 0);
-    } else if (accmode == O_RDWR) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_RDWR", NULL, 0);
-    }
-
-
-    if (open_flags_hex & O_CREAT) {
-        bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_CREAT", NULL, 0);
-    }
-    if (open_flags_hex & O_EXCL) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_EXCL", NULL, 0);
-    }
-    if (open_flags_hex & O_NOCTTY) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_NOCTTY", NULL, 0);
-    }
-    if (open_flags_hex & O_TRUNC) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_TRUNC", NULL, 0);
-    }
-    if (open_flags_hex & O_APPEND) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_APPEND", NULL, 0);
-    }
-    if (open_flags_hex & O_NONBLOCK) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_NONBLOCK", NULL, 0);
-    }
-    if (open_flags_hex & O_DSYNC) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_DSYNC", NULL, 0);
-    }
-    if (open_flags_hex & FASYNC) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "FASYNC", NULL, 0);
-    }
-    if (open_flags_hex & O_DIRECT) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_DIRECT", NULL, 0);
-    }
-    if (open_flags_hex & O_LARGEFILE) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_LARGEFILE", NULL, 0);
-    }
-    if (open_flags_hex & O_DIRECTORY) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_DIRECTORY", NULL, 0);
-    }
-    if (open_flags_hex & O_NOFOLLOW) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_NOFOLLOW", NULL, 0);
-    }
-    if (open_flags_hex & O_CLOEXEC) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_CLOEXEC", NULL, 0);
-    }
-    if (open_flags_hex & O_SYNC) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_SYNC", NULL, 0);
-    }
-    if (open_flags_hex & O_PATH) {
-       bpf_snprintf(open_flags_str, sizeof(open_flags_str), "O_PATH", NULL, 0);
-    }
-
-    update_stats(syscall_nr, 1);
-    log_event(syscall_nr, dfd, 1, 0, filename, open_flags_hex, open_flags_str, -1, -1);
-
-    return 0;
+	if (bpf_map_update_elem(&inflight, &pid_tgid, r, BPF_ANY) < 0)
+		count(SC_CNT_STASH_FAIL);
+	return 0;
 }
 
-// close syscall tracepoint
-SEC("kprobe/__x64_sys_close")
-int trace_close_entry(struct pt_regs *ctx)
-{
-    u32 syscall_nr = 3; // close
-    struct pt_regs inner = {};
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-    if (bpf_probe_read_kernel(&inner, sizeof(inner), inner_ptr) < 0)
-        return 0;
-    struct pt_regs *p = &inner;
-
-    unsigned int fd = (unsigned int)PT_REGS_PARM1(p);  /* rdi */
-
-    update_stats(syscall_nr, 1);
-    log_event(syscall_nr, fd, 1, 0, "", 0, "", -1, -1);
-
-    return 0;
-}
-
-// lseek syscall tracepoint
-SEC("kprobe/__x64_sys_lseek")
-int trace_lseek_entry(struct pt_regs *ctx)
-{
-    u32 syscall_nr = 8; // lseek
-    struct pt_regs inner = {};
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-    if (bpf_probe_read_kernel(&inner, sizeof(inner), inner_ptr) < 0)
-        return 0;
-
-    struct pt_regs *p = &inner;
-
-    unsigned int fd     = (unsigned int)PT_REGS_PARM1(p);  /* rdi ✓ */
-    s64        offset = (s64)PT_REGS_PARM2(p);         /* rsi ✓ */
-    unsigned int whence = (unsigned int)PT_REGS_PARM3(p);  /* rdx ✓ */
-
-    u64 abs_offset = offset > 0 ? (u64)offset : (u64)-offset;
-
-    update_stats(syscall_nr, abs_offset);
-    log_event(syscall_nr, fd, abs_offset, (loff_t)offset, "", whence, "", -1, -1);
-
-    return 0;
-}
-
-// pread64 syscall tracepoint
-SEC("kprobe/__x64_sys_pread64")
-int trace_pread_entry(struct pt_regs *ctx)
-{
-    u32 syscall_nr = 17; // pread64
-    struct pt_regs inner = {};
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-    if (bpf_probe_read_kernel(&inner, sizeof(inner), inner_ptr) < 0)
-        return 0;
-
-    struct pt_regs *p = &inner;
-
-    unsigned int fd     = (unsigned int)PT_REGS_PARM1(p);  /* rdi ✓ */
-    u64          buf    = (u64)PT_REGS_PARM2(p);           /* rsi — buf ptr, not logged */
-    size_t       size   = (size_t)PT_REGS_PARM3(p);        /* rdx ✓ */
-
-    /* pread64 arg4 = offset uses r10 not rcx — same as mmap arg4 */
-    loff_t offset = (loff_t)inner.r10;
-
-    update_stats(syscall_nr, size);
-    log_event(syscall_nr, fd, size, offset, "", 0, "", -1, -1);
-
-    return 0;
-}
-
-// pwrite64 syscall tracepoint
-SEC("kprobe/__x64_sys_pwrite64")
-int trace_pwrite_entry(struct pt_regs *ctx)
-{
-    u32 syscall_nr = 18; // pwrite64
-    struct pt_regs inner = {};
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-    if (bpf_probe_read_kernel(&inner, sizeof(inner), inner_ptr) < 0)
-        return 0;
-
-    struct pt_regs *p = &inner;
-
-    unsigned int fd     = (unsigned int)PT_REGS_PARM1(p);
-    size_t       size   = (size_t)PT_REGS_PARM3(p);
-    loff_t       offset = (loff_t)inner.r10;   /* arg4 = r10 ✓ */
-
-    update_stats(syscall_nr, size);
-    log_event(syscall_nr, fd, size, offset, "", 0, "", -1, -1);
-
-    return 0;
-}
-
-// mmap syscall tracepoint
-SEC("kprobe/__x64_sys_mmap")
-int trace_mmap_entry(struct pt_regs *ctx)
-{
-    u32 syscall_nr = 9; // mmap syscall
-    /*
-     * Safely read the inner pt_regs pointer via bpf_probe_read_kernel.
-     * Direct cast of PT_REGS_PARM1(ctx) gives a scalar the verifier
-     * won't allow dereferencing — read it through the helper instead.
-     */
-    struct pt_regs inner = {};
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-    if (bpf_probe_read_kernel(&inner, sizeof(inner), inner_ptr) < 0)
-        return 0;
-
-    /* now read args from the local copy — all lvalues, verifier happy */
-    unsigned int fd        = (unsigned int)PT_REGS_PARM5(&inner);
-    size_t       length    = (size_t)PT_REGS_PARM2(&inner);
-    loff_t       offset    = (loff_t)PT_REGS_PARM6(&inner);
-    int          prot      = (int)PT_REGS_PARM3(&inner);
-    int          map_flags = (int)inner.r10;
-    char open_flags_str[128] = {};
-    __u32 pos    = 0;
-    int   need_sep = 0;
-
-     /*
-     * Pack prot and map_flags as "PROT:FLAGS" hex string — tiny, fixed size,
-     * no unrolled loops. Decoded in userspace parse_mmap_flags().
-     * e.g. prot=3, map_flags=2 → "0x00000003:0x00000002"
-     */
-
-    /* emit "0x" + 8 hex digits for prot */
-    const char hex[] = "0123456789abcdef";
-    open_flags_str[pos++] = '0';
-    open_flags_str[pos++] = 'x';
-    #pragma unroll
-    for (int i = 7; i >= 0; i--)
-        open_flags_str[pos++] = hex[((unsigned)prot >> (i * 4)) & 0xF];
-
-    open_flags_str[pos++] = ':';
-
-    /* emit "0x" + 8 hex digits for map_flags */
-    open_flags_str[pos++] = '0';
-    open_flags_str[pos++] = 'x';
-    #pragma unroll
-    for (int i = 7; i >= 0; i--)
-        open_flags_str[pos++] = hex[((unsigned)map_flags >> (i * 4)) & 0xF];
-
-    open_flags_str[pos] = '\0';
-    /* result: "0x00000003:0x00000002" — 21 bytes, fixed, verifier-friendly */
-
-    open_flags_str[pos] = '\0';
-
-    update_stats(syscall_nr, length);
-    log_event(syscall_nr, fd, length, offset, "", 0, open_flags_str, -1, -1);
-
-    return 0;
-}
-
-/*mmap exit syscall tracepoint */
-SEC("kretprobe/__x64_sys_mmap")
-int trace_mmap_exit(struct pt_regs *ctx)
-{
-    u32 syscall_nr = 9; // mmap syscall
-    unsigned long ret_addr = (unsigned long)PT_REGS_RC(ctx);
-
-    char filename[256] = {};
-    if (ret_addr == (unsigned long)-1UL) {
-        filename[0] = '0'; filename[1] = 'x'; filename[2] = '0'; filename[3] = '\0';
-    } else {
-        const char hex[] = "0123456789abcdef";
-        filename[0] = '0';
-        filename[1] = 'x';
-        #pragma unroll
-        for (int i = 0; i < 16; i++)
-            filename[2 + i] = hex[(ret_addr >> ((15 - i) * 4)) & 0xF];
-        filename[18] = '\0';
-    }
-
-    update_stats(syscall_nr, 0);
-    log_event(syscall_nr, 0, 0, 0, filename, 0, "", -1, -1);
-
-    return 0;
-}
-
-//munmap syscall tracepoint
-SEC("kprobe/__x64_sys_munmap")
-int trace_munmap_entry(struct pt_regs *ctx)
-{
-    u32 syscall_nr = 11;
-    /* read only the two registers we need — not full pt_regs */
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-
-    unsigned long addr   = 0;
-    size_t        length = 0;
-
-    /* read addr (rdi = offset 112) and length (rsi = offset 104) directly */
-    bpf_probe_read_kernel(&addr,   sizeof(addr),   &inner_ptr->di);
-    bpf_probe_read_kernel(&length, sizeof(length),  &inner_ptr->si);
-
-    /* encode addr as hex into filename[] — replayer uses it as cap_addr key */
-    char filename[256] = {};
-    const char hex[] = "0123456789abcdef";
-    filename[0] = '0';
-    filename[1] = 'x';
-    #pragma unroll
-    for (int i = 0; i < 16; i++)
-        filename[2 + i] = hex[(addr >> ((15 - i) * 4)) & 0xF];
-    filename[18] = '\0';
-
-    update_stats(syscall_nr, length);
-    log_event(syscall_nr, -1, length, 0, filename, 0, "", -1, -1);
-
-    return 0;
-}
-
-// readv syscall tracepoint
-SEC("kprobe/__x64_sys_readv")
-int trace_readv_entry(struct pt_regs *ctx)
-{
-    u32 syscall_nr = 19;
-    struct pt_regs inner = {};
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-    if (bpf_probe_read_kernel(&inner, sizeof(inner), inner_ptr) < 0)
-        return 0;
-
-    struct pt_regs *p = &inner;
-    unsigned int fd    = (unsigned int)PT_REGS_PARM1(p);  /* rdi */
-    unsigned long count = (unsigned long)PT_REGS_PARM3(p); /* rdx = iovcnt */
-
-    update_stats(syscall_nr, count);
-    log_event(syscall_nr, fd, count, 0, "", 0, "", -1, -1);
-
-    return 0;
-}
-
-// writev syscall tracepoint
-SEC("kprobe/__x64_sys_writev")
-int trace_writev_entry(struct pt_regs *ctx)
-{
-    u32 syscall_nr = 20; // writev
-    struct pt_regs inner = {};
-    struct pt_regs *inner_ptr = (struct pt_regs *)PT_REGS_PARM1(ctx);
-    if (bpf_probe_read_kernel(&inner, sizeof(inner), inner_ptr) < 0)
-        return 0;
-
-    struct pt_regs *p = &inner;
-    unsigned int fd    = (unsigned int)PT_REGS_PARM1(p);  /* rdi ✓ */
-    unsigned long count = (unsigned long)PT_REGS_PARM3(p); /* rdx = iovcnt ✓ */
-
-    update_stats(syscall_nr, count);
-    log_event(syscall_nr, fd, count, 0, "", 0, "", -1, -1);
-
-    return 0;
-}
-
-SEC("tracepoint/syscalls/sys_enter_fsync")
-int trace_fsync_entry(struct trace_event_raw_sys_enter *ctx)
-{
-    u32 syscall_nr = 74; // fsync
-    unsigned int fd = (unsigned int)ctx->args[0];
-
-    update_stats(syscall_nr, 1);
-    log_event(syscall_nr, fd, 1, 0, "", 0, "", -1, -1);
-
-    return 0;
-}
-
-// syscall exit tracepoint
 SEC("tracepoint/raw_syscalls/sys_exit")
-int trace_sys_exit(struct trace_event_raw_sys_exit *ctx)
+int sc_exit(struct trace_event_raw_sys_exit *ctx)
 {
-    u32 syscall_nr  = ctx->id;   // syscall number
-    long ret = ctx->ret; // return value
-    long error_code  = (ret < 0) ? ret : 0;   /* negative errno or 0 */
+	u64 pid_tgid = bpf_get_current_pid_tgid();
+	u32 tgid = pid_tgid >> 32;
+	long nr = ctx->id;
+	struct call_rec *r, *out;
 
-    /* filter to tracked syscalls only */
-    if (syscall_nr != 0  && syscall_nr != 1  && syscall_nr != 2  &&
-        syscall_nr != 3  && syscall_nr != 8  && syscall_nr != 9  &&
-        syscall_nr != 11 && syscall_nr != 17 && syscall_nr != 18 &&
-        syscall_nr != 19 && syscall_nr != 20 && syscall_nr != 74 &&
-        syscall_nr != 257)
-        return 0;
+	if (!kind_of(nr))
+		return 0;
+	if (!is_tracked(tgid))
+		return 0;
+	r = bpf_map_lookup_elem(&inflight, &pid_tgid);
+	if (!r || r->nr != (int)nr) {
+		/* A child returns from clone in a thread that never entered it,
+		 * and a call entered before attach has no stash: neither is a
+		 * loss of a tracked call. */
+		if (!(kind_of(nr) == SC_PROC && ctx->ret == 0))
+			count(SC_CNT_JOIN_MISS);
+		if (r)
+			bpf_map_delete_elem(&inflight, &pid_tgid);
+		return 0;
+	}
+	out = bpf_ringbuf_reserve(&events, sizeof(*out), 0);
+	if (!out) {
+		count(SC_CNT_RINGBUF_DROP);
+		bpf_map_delete_elem(&inflight, &pid_tgid);
+		return 0;
+	}
+	memcpy(out, r, sizeof(*out));
+	if (out->upath && out->path[0] == '\0')
+		read_path(out->path, (const char *)out->upath, &out->upath);
+	if (out->upath2 && out->path2[0] == '\0')
+		read_path(out->path2, (const char *)out->upath2, &out->upath2);
+	out->ts_exit = bpf_ktime_get_ns();
+	out->ret = ctx->ret;
+	if (out->kind == SC_MAP)
+		out->addr = (unsigned long long)ctx->ret;  /* mapping address replaces the hint */
+	bpf_ringbuf_submit(out, 0);
+	count(SC_CNT_RECORDS);
+	bpf_map_delete_elem(&inflight, &pid_tgid);
+	return 0;
+}
 
-    /*
-     * Exit record — fd=-1, size=1, offset=0 signals to the replayer
-     * that this is an exit record and should be skipped.
-     * Contains only ret and error_code — no syscall args.
-     */
-    log_event(syscall_nr, -1, 1, 0, "", 0, "", ret, error_code);
+/* Follow forked thread groups of the tracked set. */
+SEC("tracepoint/sched/sched_process_fork")
+int sc_fork(struct trace_event_raw_sched_process_fork *ctx)
+{
+	u32 parent_tgid = bpf_get_current_pid_tgid() >> 32;
+	u32 child = (u32)ctx->child_pid;
+	u8 one = 1;
 
-    return 0;
+	if (!follow_children || target_tgid == 0)
+		return 0;
+	if (!is_tracked(parent_tgid))
+		return 0;
+	bpf_map_update_elem(&tracked, &child, &one, BPF_ANY);
+	return 0;
+}
+
+SEC("tracepoint/sched/sched_process_exit")
+int sc_exit_group(struct trace_event_raw_sched_process_template *ctx)
+{
+	u64 pid_tgid = bpf_get_current_pid_tgid();
+	u32 tgid = pid_tgid >> 32;
+	u32 tid = (u32)pid_tgid;
+
+	/* drop a stale stash of an exiting thread; forget an exited group */
+	bpf_map_delete_elem(&inflight, &pid_tgid);
+	if (tid == tgid && target_tgid != 0)
+		bpf_map_delete_elem(&tracked, &tgid);
+	return 0;
 }
 
 char _license[] SEC("license") = "GPL";

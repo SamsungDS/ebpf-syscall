@@ -43,9 +43,11 @@ Each is a `*.bpf.c` + userspace loader, built by the `Makefile`. All
 attach via BTF (`fentry`/`tp_btf`), so the running kernel needs
 `CONFIG_DEBUG_INFO_BTF=y` and `/sys/kernel/btf/vmlinux`.
 
-- `syscall_monitor` — read/write/pread/pwrite etc., correlated
-  enter+exit with `{fd, offset, count, ret}`. The intent at the syscall
-  layer.
+- `syscall_monitor` — the file-related syscalls of a process tree, one
+  joined record per call (`syscall-capture-v2` JSON lines): arguments,
+  the descriptor's device/inode/type/position at entry, path, result,
+  and a loss trailer. `--exec -- cmd` starts the workload after attach.
+  The intent at the syscall layer; `syscall_replayer` re-issues it.
 - `iouring_monitor` — io_uring submission/completion intent.
 - `mmap_readamp` — demand faults via `filemap_fault`, attributed to
   `(dev, inode, pgoff)`; `--stream` records every fault for replay. The
