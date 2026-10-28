@@ -236,6 +236,11 @@ kvio-test: kvio-ir kvio-ir-test
 	@$(PYTHON) -m py_compile tools/kvio/*.py
 	@$(PYTHON) -m unittest discover -s tests -p 'test_kvio*.py' -v
 
+# Capture a small file workload and replay it; attaches BPF programs,
+# so it runs as root.
+syscall-test: $(TARGET) $(REPLAYER_TARGET)
+	sudo $(PYTHON) -m unittest tests.test_syscall_capture_replay -v
+
 # kvio resolves its helpers relative to its launcher. Keep that source-like
 # layout under libexec and expose only the launcher through bindir.
 install: install-tools install-kvio install-tool-man
