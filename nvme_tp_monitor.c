@@ -32,9 +32,24 @@ struct tp_cmd_event {
 	unsigned int hwq;
 	int cid;
 	unsigned char nvme_opcode;
-	unsigned char _pad[3];
+	unsigned char geom;
+	unsigned short control;
 	char disk[16];
+	unsigned long long kseq;
+	unsigned int dsm_nr;
+	unsigned int dsm_attr;
 };
+
+#define GEOM_NONE  0
+#define GEOM_RANGE 1
+#define GEOM_DSM   2
+
+/* rw.control bits, NVM command set: bit 14 is Force Unit Access. */
+#define NVME_RW_FUA (1u << 14)
+/* Dataset Management attribute bit 2 asks the drive to deallocate. */
+#define NVME_DSMGMT_AD (1u << 2)
+/* One Dataset Management range descriptor is 16 bytes of host data. */
+#define NVME_DSM_RANGE_BYTES 16ULL
 
 struct tp_cmp_event {
 	unsigned int ev_type;
@@ -43,6 +58,11 @@ struct tp_cmp_event {
 	unsigned long long lat_ns;
 	unsigned int hwq;
 	int cid;
+	unsigned long long kseq;
+	unsigned int nsid;
+	unsigned char retries;
+	unsigned char _pad[3];
+	char disk[16];
 };
 
 static volatile sig_atomic_t stop;
@@ -85,7 +105,30 @@ static const char *nvme_op(unsigned char op)
 	case 0x01: return "write";
 	case 0x02: return "read";
 	case 0x00: return "flush";
+	case 0x04: return "write_uncor";
+	case 0x05: return "compare";
+	case 0x08: return "write_zeroes";
+	case 0x09: return "dsm";
+	case 0x0c: return "verify";
+	case 0x7d: return "zone_append";
 	default:   return "other";
+	}
+}
+
+/* Host data the command transfers.  Only read, write, compare and zone
+ * append move the LBA range's bytes; write zeroes, verify and write
+ * uncorrectable name a range and move nothing; flush moves nothing; a
+ * Dataset Management command moves its range descriptors. */
+static unsigned long long data_len_of(const struct tp_cmd_event *e,
+				      unsigned long long range_bytes)
+{
+	switch (e->nvme_opcode) {
+	case 0x01: case 0x02: case 0x05: case 0x7d:
+		return range_bytes;
+	case 0x09:
+		return ((unsigned long long)e->dsm_nr + 1) * NVME_DSM_RANGE_BYTES;
+	default:
+		return 0;
 	}
 }
 
@@ -100,23 +143,43 @@ static int handle_event(void *ctx, void *data, size_t sz)
 		const struct tp_cmd_event *e = data;
 		if (disk_filter && strncmp(e->disk, disk_filter, sizeof(e->disk)))
 			return 0;
-		unsigned long long nlb = (unsigned long long)e->nlb_zero + 1;
+		/* nlb and bytes describe the LBA range and are zero when the
+		 * command has none; data_len is the host data transferred. */
+		unsigned long long nlb = e->geom == GEOM_RANGE ?
+			(unsigned long long)e->nlb_zero + 1 : 0;
+		unsigned long long range_bytes = nlb * lba_size;
+		const char *geom = e->geom == GEOM_RANGE ? "range" :
+				   e->geom == GEOM_DSM ? "dsm" : "none";
 		fprintf(out,
 			"{\"event_type\":\"nvme_cmd\",\"disk\":\"%s\",\"nsid\":%u,"
-			"\"seq\":%llu,"
-			"\"nvme_opcode\":%u,\"op_name\":\"%s\",\"slba\":%llu,\"nlb\":%llu,"
-			"\"bytes\":%llu,\"data_len\":%llu,\"hwq\":%u,\"cid\":%d,\"ts\":%llu}\n",
-			e->disk, e->nsid, command_seq++, e->nvme_opcode, nvme_op(e->nvme_opcode),
-			e->slba, nlb, nlb * lba_size, nlb * lba_size, e->hwq, e->cid,
-			e->ts);
+			"\"seq\":%llu,\"kseq\":%llu,"
+			"\"nvme_opcode\":%u,\"op_name\":\"%s\",\"geom\":\"%s\","
+			"\"slba\":%llu,\"nlb\":%llu,"
+			"\"bytes\":%llu,\"data_len\":%llu,",
+			e->disk, e->nsid, command_seq++, e->kseq,
+			e->nvme_opcode, nvme_op(e->nvme_opcode), geom,
+			e->slba, nlb, range_bytes, data_len_of(e, range_bytes));
+		if (e->geom == GEOM_RANGE)
+			fprintf(out, "\"control\":%u,\"fua\":%s,",
+				e->control, (e->control & NVME_RW_FUA) ? "true" : "false");
+		if (e->geom == GEOM_DSM)
+			fprintf(out,
+				"\"dsm_ranges\":%llu,\"dsm_attr\":%u,\"deallocate\":%s,",
+				(unsigned long long)e->dsm_nr + 1, e->dsm_attr,
+				(e->dsm_attr & NVME_DSMGMT_AD) ? "true" : "false");
+		fprintf(out, "\"hwq\":%u,\"cid\":%d,\"ts\":%llu}\n",
+			e->hwq, e->cid, e->ts);
 	} else if (ev_type == EV_CMP && sz >= sizeof(struct tp_cmp_event)) {
 		const struct tp_cmp_event *e = data;
-		/* cmp events carry no disk; consumers pair by (hwq, cid, ts order)
-		 * or simply use lat_ns distributions. */
+		/* kseq names the setup record this completion belongs to; pair
+		 * by it.  hwq and cid stay for older consumers, but the driver
+		 * reuses that pair. */
 		fprintf(out,
-			"{\"event_type\":\"nvme_cmp\",\"status\":%u,\"lat_ns\":%llu,"
+			"{\"event_type\":\"nvme_cmp\",\"disk\":\"%s\",\"nsid\":%u,"
+			"\"kseq\":%llu,\"status\":%u,\"retries\":%u,\"lat_ns\":%llu,"
 			"\"hwq\":%u,\"cid\":%d,\"ts\":%llu}\n",
-			e->status, e->lat_ns, e->hwq, e->cid, e->ts);
+			e->disk, e->nsid, e->kseq, e->status, e->retries, e->lat_ns,
+			e->hwq, e->cid, e->ts);
 	}
 	return 0;
 }
@@ -242,8 +305,12 @@ int main(int argc, char **argv)
 		if (dur && difftime(now, t0) >= dur) break;
 	}
 	ring_buffer__free(rb);
-	fprintf(out, "{\"event_type\":\"drops\",\"dropped\":%llu}\n",
-		(unsigned long long)skel->bss->dropped);
+	fprintf(out,
+		"{\"event_type\":\"drops\",\"dropped\":%llu,"
+		"\"inflight_fail\":%llu,\"commands_seen\":%llu}\n",
+		(unsigned long long)skel->bss->dropped,
+		(unsigned long long)skel->bss->inflight_fail,
+		(unsigned long long)skel->bss->next_kseq);
 	nvme_tp_monitor_bpf__destroy(skel);
 	if (jsonl) fclose(out);
 	fprintf(stderr, "nvme_tp_monitor: done\n");
