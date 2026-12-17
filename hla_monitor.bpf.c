@@ -486,9 +486,14 @@ union nvme_result {
 	__le64 u64;
 } __attribute__((preserve_access_index));
 
+struct nvme_ctrl {
+	int instance;
+} __attribute__((preserve_access_index));
+
 struct nvme_request {
 	struct nvme_command *cmd;
 	union nvme_result result;
+	struct nvme_ctrl *ctrl;
 	__u16 status;
 	__u8  retries;
 } __attribute__((preserve_access_index));
@@ -1379,10 +1384,10 @@ struct inflight_nvme_cmd_val {
     __u32 dsm_attr;
     __u32 tid;
     __u32 tgid;
+    __s32 ctrl_id;
     __u16 control;
     __u8  nvme_opcode;
     __u8  geom;
-    __u8  _pad[4];
     char  disk[DISKNAME_SZ];
 };
 
@@ -1445,6 +1450,13 @@ int BPF_PROG(nvme_setup, struct request *req, struct nvme_command *cmd)
 	}
     val.tid = tid;
     val.tgid = pid;
+    
+    val.ctrl_id = -1;
+    __u64 pdu = (__u64)(unsigned long)req + bpf_core_type_size(struct request);
+    struct nvme_ctrl *ctrl = BPF_CORE_READ((struct nvme_request *)pdu, ctrl);
+    if (ctrl)
+        val.ctrl_id = BPF_CORE_READ(ctrl, instance);
+    
     get_ctx(tid, pid, &(val.c));
 
 	if (bpf_map_update_elem(&inflight_nvme_cmd, &key, &val, BPF_ANY)) {
@@ -1496,6 +1508,7 @@ int BPF_PROG(nvme_complete, struct request *req)
     e->dsm_attr    = v->dsm_attr;
     e->tid         = v->tid;
     e->tgid        = v->tgid;
+    e->ctrl_id     = v->ctrl_id;
     e->c           = v->c;
     
     __builtin_memset(e->_pad, 0, sizeof(e->_pad));

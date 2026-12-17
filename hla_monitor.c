@@ -437,16 +437,16 @@ static int handle_event(
             if (sz >= sizeof(struct tp_cmp_event)) {
                 const struct tp_cmp_event *e = data;
                 fprintf(minfo->jsonl_fd,
-                    "{\"event_type\": \"nvme_io_cmp\", \"ts_complete\": %llu, \"ts_setup\": %llu, "
-                    "\"lat_ns\": %llu, \"disk\": \"%s\", \"qid\": %d, \"cid\": %d, \"nsid\": %u, "
-                    "\"status\": %u, \"result\": %llu, \"retries\": %u, "
-                    "\"opcode\": %u, \"slba\": %llu, \"nlb\": %u, "
+                    "{\"event_type\": \"nvme_io_cmp\", \"ts_setup\": %llu, "
+                    "\"ts_complete\": %llu, \"lat_ns\": %llu, \"disk\": \"%s\", "
+                    "\"ctrl_id\": %d, \"qid\": %d, \"cid\": %d, \"opcode\": %u, "
+                    "\"nsid\": %u, \"slba\": %llu, \"nlb\": %u, \"status\": %u, "
+                    "\"result\": %llu, \"retries\": %u, "
                     "\"tid\": %u, \"tgid\": %u, \"in_getitem\": %u, \"idx\": %lld, "
                     "\"worker_id\": %lld, \"in_op\": %u, \"op_id\": %lld, \"src_rank\": %lld}\n",
-                    e->ts, e->ts_setup, 
-                    e->lat_ns, e->disk, e->qid, e->cid, e->nsid, 
+                    e->ts_setup, e->ts, e->lat_ns, e->disk, e->ctrl_id, 
+                    e->qid, e->cid, e->nvme_opcode, e->nsid, e->slba, e->nlb_zero, 
                     e->status, e->result, e->retries, 
-                    e->nvme_opcode, e->slba, e->nlb_zero, 
                     e->tid, e->tgid, e->c.in_getitem, e->c.idx, 
                     e->c.wid, e->c.in_op, e->c.op, e->c.src_rank);
             }

@@ -180,11 +180,12 @@ struct tp_cmp_event {
 	__u32 dsm_attr;     /* DSM attributes; bit 2 is deallocate */
     __u32 tid;
     __u32 tgid;
+    __s32 ctrl_id;
     __u16 control;      /* rw.control, CPU order; valid when geom == GEOM_RANGE */
     __u8  nvme_opcode;
     __u8  geom;         /* GEOM_* */
 	__u8  retries;      /* nvme_request.retries at completion */
-	__u8  _pad[3];
+	__u8  _pad[7];
 	char  disk[DISKNAME_SZ];  /* req->q->disk->disk_name, e.g. nvme1n1 */
 };
 
