@@ -23,9 +23,8 @@
 /* run ls /sys/kernel/btf | grep nvme 
  * If it shows nvme_core, get struct from module BPF by running
  *   bpftool btf dump file /sys/kernel/btf/nvme_core format c --base
- *  and copy struct definitions here.
- * If nvme_core is not listed, use the format file by running
- *   sudo cat /sys/kernel/tracing/events/nvme/nvme_setup_cmd/format */
+ *  and copy struct definitions here. 
+ */
 
 
 struct nvme_abort_cmd {

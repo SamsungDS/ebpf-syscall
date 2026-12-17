@@ -555,7 +555,7 @@ int setup_monitor(struct monitor_info *minfo)
     }
     
     if (!kernel_at_least(5, 16)) {
-        fprintf(stderr, "%s: kernel < 5.16, nvme_setup_cmd probe disabled. Aborting\n",
+        fprintf(stderr, "%s: kernel < 5.16. Aborting\n",
                 MSG_ERR_PREFIX);
         //bpf_program__set_autoload(minfo->skel->progs.on_nvme_setup_cmd, false);
         return 2;
