@@ -719,6 +719,15 @@ static __always_inline __u32 get_tid()
     return (__u32)bpf_get_current_pid_tgid();
 }
 
+/*TODO: Claude suggested to remove scoped_major fallback as all 
+ *          NVMe namespaces share same major.
+ *      It is a limitation only to .bt format, for NVMe probes: tracepoint 
+            arguments carry only a disk name string, not a dev_t.
+ *      Block tracepoint reports the whole-disk device, 
+ *          while a file's st_dev can be a partition.
+ *      Possible fix: match the whole disk exactly and resolve the whole-disk 
+ *                    device when the scope is set
+ */
 static __always_inline bool dev_in_scope(__u32 dev)
 {
     __u32 major = dev >> 20;
@@ -1408,6 +1417,12 @@ int BPF_PROG(nvme_setup, struct request *req, struct nvme_command *cmd)
     const __u32 pid = get_pid();
 	struct gendisk *d = BPF_CORE_READ(req, q, disk);
 	
+    __u32 dev = 0;
+    if (d) {
+        dev = ((__u32)BPF_CORE_READ(d, major) << 20) | BPF_CORE_READ(d, first_minor);
+    }
+    if (!dev_in_scope(dev)) /*Admin commands have no gendisk (dev = 0)*/
+        return 0;
     //TODO: Kaitrace was filtering by opcode NVME_OP_WRITE or NVME_OP_READ
 
 	__u64 now = bpf_ktime_get_ns();
