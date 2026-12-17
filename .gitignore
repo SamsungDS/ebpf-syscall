@@ -5,8 +5,11 @@ vmlinux.h
 *.bpf.o
 *.skel.h
 libbpf/
+build/
 
 # compiled binaries
+/syscall_replayer
+/nvme_tp_monitor
 /syscall_monitor
 /mmap_readamp
 /iouring_monitor

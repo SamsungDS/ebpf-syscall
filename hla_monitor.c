@@ -20,7 +20,7 @@
 
 #define OUTPUT_FORMAT "F1"
 #define OUTPUT_V_MAJOR 0
-#define OUTPUT_V_MINOR 1
+#define OUTPUT_V_MINOR 2
 
 /* eBPF event ring buffer polling sleep timeout, in milliseconds */
 #define RING_BUF_POLL_SLEEP_MS 200
@@ -418,20 +418,24 @@ static int handle_event(
             }
             break;
         case NVME_IO_EVENT:
-            if (sz >= sizeof(struct nvme_io_event)) {
-                const struct nvme_io_event *e = data;
+            if (sz >= sizeof(struct tp_nvme_complete_event)) {
+                const struct tp_nvme_complete_event *e = data;
                 fprintf(minfo->jsonl_fd,
-                    "{\"event_type\": \"nvme_io\", \"ts_setup\": %llu, \"ts_complete\": 0, "
-                    "\"disk\": \"%s\", \"ctrl_id\": %d, \"qid\": %d, \"cid\": %d, "
-                    "\"opcode\": %u, \"nsid\": %u, \"slba\": %llu, \"nlb\": %llu, "
-                    "\"status\": 0, \"result\": 0, \"retries\": 0, \"tid\": %u, \"tgid\": %u, "
-                    "\"in_getitem\": %u, \"idx\": %lld, \"worker_id\": %lld, \"in_op\": %u, "
-                    "\"op_id\": %lld, \"src_rank\": %lld}\n",
-                    e->ts_setup, e->disk, e->ctrl_id, e->qid, e->cid, e->opcode,
-                    e->nsid, e->slba, e->nlb, e->tid, e->tgid, e->c.in_getitem,
-                    e->c.idx, e->c.wid, e->c.in_op, e->c.op, e->c.src_rank);
+                    "{\"event_type\": \"nvme_io\", \"ts_setup\": %llu, "
+                    "\"ts_complete\": %llu, \"lat_ns\": %llu, \"disk\": \"%s\", "
+                    "\"ctrl_id\": %d, \"qid\": %d, \"cid\": %d, \"opcode\": %u, "
+                    "\"nsid\": %u, \"slba\": %llu, \"nlb\": %u, \"status\": %u, "
+                    "\"result\": %llu, \"retries\": %u, "
+                    "\"tid\": %u, \"tgid\": %u, \"in_getitem\": %u, \"idx\": %lld, "
+                    "\"worker_id\": %lld, \"in_op\": %u, \"op_id\": %lld, \"src_rank\": %lld}\n",
+                    e->cmd.ts_setup, e->ts, e->lat_ns, e->cmd.disk, e->cmd.ctrl_id, 
+                    e->cmd.qid, e->cmd.cid, e->cmd.nvme_opcode, e->cmd.nsid, e->cmd.slba, e->cmd.nlb_zero, 
+                    e->status, e->result, e->retries, 
+                    e->cmd.tid, e->cmd.tgid, e->cmd.c.in_getitem, e->cmd.c.idx, 
+                    e->cmd.c.wid, e->cmd.c.in_op, e->cmd.c.op, e->cmd.c.src_rank);
             }
             break;
+            
         default:
             fprintf(stderr, "%s: invalid event %u received\n", 
                             MSG_ERR_PREFIX, ev_type);
@@ -551,7 +555,7 @@ int setup_monitor(struct monitor_info *minfo)
     }
     
     if (!kernel_at_least(5, 16)) {
-        fprintf(stderr, "%s: kernel < 5.16, nvme_setup_cmd probe disabled. Aborting\n",
+        fprintf(stderr, "%s: kernel < 5.16. Aborting\n",
                 MSG_ERR_PREFIX);
         //bpf_program__set_autoload(minfo->skel->progs.on_nvme_setup_cmd, false);
         return 2;
