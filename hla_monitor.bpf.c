@@ -43,6 +43,456 @@ struct trace_event_raw_nvme_setup_cmd  {
 _Static_assert(offsetof(struct trace_event_raw_nvme_setup_cmd, cdw10) == 61, 
     "Wrong offset of cdw10. See nvme_core definition on your machine");
 
+
+
+struct nvme_abort_cmd {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__u32 rsvd1[9];
+	__le16 sqid;
+	__u16 cid;
+	__u32 rsvd11[5];
+};
+
+struct nvme_ana_group_desc {
+	__le32 grpid;
+	__le32 nnsids;
+	__le64 chgcnt;
+	__u8 state;
+	__u8 rsvd17[15];
+	__le32 nsids[0];
+};
+
+struct nvme_ana_rsp_hdr {
+	__le64 chgcnt;
+	__le16 ngrps;
+	__le16 rsvd10[3];
+};
+
+struct nvme_sgl_desc {
+	__le64 addr;
+	__le32 length;
+	__u8 rsvd[3];
+	__u8 type;
+};
+
+struct nvme_keyed_sgl_desc {
+	__le64 addr;
+	__u8 length[3];
+	__u8 key[4];
+	__u8 type;
+};
+
+union nvme_data_ptr {
+	struct {
+		__le64 prp1;
+		__le64 prp2;
+	};
+	struct nvme_sgl_desc sgl;
+	struct nvme_keyed_sgl_desc ksgl;
+};
+
+struct nvme_common_command {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__le32 cdw2[2];
+	__le64 metadata;
+	union nvme_data_ptr dptr;
+	union {
+		struct {
+			__le32 cdw10;
+			__le32 cdw11;
+			__le32 cdw12;
+			__le32 cdw13;
+			__le32 cdw14;
+			__le32 cdw15;
+		};
+		struct {
+			__le32 cdw10;
+			__le32 cdw11;
+			__le32 cdw12;
+			__le32 cdw13;
+			__le32 cdw14;
+			__le32 cdw15;
+		} cdws;
+	};
+};
+
+struct nvme_rw_command {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__le32 cdw2;
+	__le32 cdw3;
+	__le64 metadata;
+	union nvme_data_ptr dptr;
+	__le64 slba;
+	__le16 length;
+	__le16 control;
+	__le32 dsmgmt;
+	__le32 reftag;
+	__le16 lbat;
+	__le16 lbatm;
+};
+
+struct nvme_identify {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__u64 rsvd2[2];
+	union nvme_data_ptr dptr;
+	__u8 cns;
+	__u8 rsvd3;
+	__le16 ctrlid;
+	__le16 cnssid;
+	__u8 rsvd11;
+	__u8 csi;
+	__u32 rsvd12[4];
+};
+
+struct nvme_features {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__u64 rsvd2[2];
+	union nvme_data_ptr dptr;
+	__le32 fid;
+	__le32 dword11;
+	__le32 dword12;
+	__le32 dword13;
+	__le32 dword14;
+	__le32 dword15;
+};
+
+struct nvme_create_cq {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__u32 rsvd1[5];
+	__le64 prp1;
+	__u64 rsvd8;
+	__le16 cqid;
+	__le16 qsize;
+	__le16 cq_flags;
+	__le16 irq_vector;
+	__u32 rsvd12[4];
+};
+
+struct nvme_create_sq {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__u32 rsvd1[5];
+	__le64 prp1;
+	__u64 rsvd8;
+	__le16 sqid;
+	__le16 qsize;
+	__le16 sq_flags;
+	__le16 cqid;
+	__u32 rsvd12[4];
+};
+
+struct nvme_delete_queue {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__u32 rsvd1[9];
+	__le16 qid;
+	__u16 rsvd10;
+	__u32 rsvd11[5];
+};
+
+struct nvme_download_firmware {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__u32 rsvd1[5];
+	union nvme_data_ptr dptr;
+	__le32 numd;
+	__le32 offset;
+	__u32 rsvd12[4];
+};
+
+struct nvme_format_cmd {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__u64 rsvd2[4];
+	__le32 cdw10;
+	__u32 rsvd11[5];
+};
+
+struct nvme_dsm_cmd {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__u64 rsvd2[2];
+	union nvme_data_ptr dptr;
+	__le32 nr;
+	__le32 attributes;
+	__u32 rsvd12[4];
+};
+
+struct nvme_write_zeroes_cmd {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__u64 rsvd2;
+	__le64 metadata;
+	union nvme_data_ptr dptr;
+	__le64 slba;
+	__le16 length;
+	__le16 control;
+	__le32 dsmgmt;
+	__le32 reftag;
+	__le16 lbat;
+	__le16 lbatm;
+};
+
+struct nvme_zone_mgmt_send_cmd {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__le32 cdw2[2];
+	__le64 metadata;
+	union nvme_data_ptr dptr;
+	__le64 slba;
+	__le32 cdw12;
+	__u8 zsa;
+	__u8 select_all;
+	__u8 rsvd13[2];
+	__le32 cdw14[2];
+};
+
+struct nvme_zone_mgmt_recv_cmd {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__le64 rsvd2[2];
+	union nvme_data_ptr dptr;
+	__le64 slba;
+	__le32 numd;
+	__u8 zra;
+	__u8 zrasf;
+	__u8 pr;
+	__u8 rsvd13;
+	__le32 cdw14[2];
+};
+
+struct nvme_get_log_page_command {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__u64 rsvd2[2];
+	union nvme_data_ptr dptr;
+	__u8 lid;
+	__u8 lsp;
+	__le16 numdl;
+	__le16 numdu;
+	__le16 lsi;
+	union {
+		struct {
+			__le32 lpol;
+			__le32 lpou;
+		};
+		__le64 lpo;
+	};
+	__u8 rsvd14[3];
+	__u8 csi;
+	__u32 rsvd15;
+};
+
+struct nvmf_common_command {
+	__u8 opcode;
+	__u8 resv1;
+	__u16 command_id;
+	__u8 fctype;
+	__u8 resv2[35];
+	__u8 ts[24];
+};
+
+struct nvmf_connect_command {
+	__u8 opcode;
+	__u8 resv1;
+	__u16 command_id;
+	__u8 fctype;
+	__u8 resv2[19];
+	union nvme_data_ptr dptr;
+	__le16 recfmt;
+	__le16 qid;
+	__le16 sqsize;
+	__u8 cattr;
+	__u8 resv3;
+	__le32 kato;
+	__u8 resv4[12];
+};
+
+struct nvmf_property_set_command {
+	__u8 opcode;
+	__u8 resv1;
+	__u16 command_id;
+	__u8 fctype;
+	__u8 resv2[35];
+	__u8 attrib;
+	__u8 resv3[3];
+	__le32 offset;
+	__le64 value;
+	__u8 resv4[8];
+};
+
+struct nvmf_property_get_command {
+	__u8 opcode;
+	__u8 resv1;
+	__u16 command_id;
+	__u8 fctype;
+	__u8 resv2[35];
+	__u8 attrib;
+	__u8 resv3[3];
+	__le32 offset;
+	__u8 resv4[16];
+};
+
+struct nvmf_auth_common_command {
+	__u8 opcode;
+	__u8 resv1;
+	__u16 command_id;
+	__u8 fctype;
+	__u8 resv2[19];
+	union nvme_data_ptr dptr;
+	__u8 resv3;
+	__u8 spsp0;
+	__u8 spsp1;
+	__u8 secp;
+	__le32 al_tl;
+	__u8 resv4[16];
+};
+
+struct nvmf_auth_send_command {
+	__u8 opcode;
+	__u8 resv1;
+	__u16 command_id;
+	__u8 fctype;
+	__u8 resv2[19];
+	union nvme_data_ptr dptr;
+	__u8 resv3;
+	__u8 spsp0;
+	__u8 spsp1;
+	__u8 secp;
+	__le32 tl;
+	__u8 resv4[16];
+};
+
+struct nvmf_auth_receive_command {
+	__u8 opcode;
+	__u8 resv1;
+	__u16 command_id;
+	__u8 fctype;
+	__u8 resv2[19];
+	union nvme_data_ptr dptr;
+	__u8 resv3;
+	__u8 spsp0;
+	__u8 spsp1;
+	__u8 secp;
+	__le32 al;
+	__u8 resv4[16];
+};
+
+struct nvme_dbbuf {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__u32 rsvd1[5];
+	__le64 prp1;
+	__le64 prp2;
+	__u32 rsvd12[6];
+};
+
+struct nvme_directive_cmd {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__u64 rsvd2[2];
+	union nvme_data_ptr dptr;
+	__le32 numd;
+	__u8 doper;
+	__u8 dtype;
+	__le16 dspec;
+	__u8 endir;
+	__u8 tdtype;
+	__u16 rsvd15;
+	__u32 rsvd16[3];
+};
+
+struct nvme_io_mgmt_recv_cmd {
+	__u8 opcode;
+	__u8 flags;
+	__u16 command_id;
+	__le32 nsid;
+	__le64 rsvd2[2];
+	union nvme_data_ptr dptr;
+	__u8 mo;
+	__u8 rsvd11;
+	__u16 mos;
+	__le32 numd;
+	__le32 cdw12[4];
+};
+
+struct nvme_command {
+	union {
+		struct nvme_common_command common;
+		struct nvme_rw_command rw;
+		struct nvme_identify identify;
+		struct nvme_features features;
+		struct nvme_create_cq create_cq;
+		struct nvme_create_sq create_sq;
+		struct nvme_delete_queue delete_queue;
+		struct nvme_download_firmware dlfw;
+		struct nvme_format_cmd format;
+		struct nvme_dsm_cmd dsm;
+		struct nvme_write_zeroes_cmd write_zeroes;
+		struct nvme_zone_mgmt_send_cmd zms;
+		struct nvme_zone_mgmt_recv_cmd zmr;
+		struct nvme_abort_cmd abort;
+		struct nvme_get_log_page_command get_log_page;
+		struct nvmf_common_command fabrics;
+		struct nvmf_connect_command connect;
+		struct nvmf_property_set_command prop_set;
+		struct nvmf_property_get_command prop_get;
+		struct nvmf_auth_common_command auth_common;
+		struct nvmf_auth_send_command auth_send;
+		struct nvmf_auth_receive_command auth_receive;
+		struct nvme_dbbuf dbbuf;
+		struct nvme_directive_cmd directive;
+		struct nvme_io_mgmt_recv_cmd imr;
+	};
+};
+
+union nvme_result {
+	__le16 u16;
+	__le32 u32;
+	__le64 u64;
+} __attribute__((preserve_access_index));
+
+struct nvme_request {
+	struct nvme_command *cmd;
+	union nvme_result result;
+	__u16 status;
+	__u8  retries;
+} __attribute__((preserve_access_index));
+
 #endif /* VMLINUX_HAS_NVME_TYPES */
 
 // Ring buffer for detailed events
@@ -911,6 +1361,155 @@ int on_nvme_setup_cmd(struct trace_event_raw_nvme_setup_cmd *ctx)
     
     bpf_ringbuf_submit(e, 0);
     return 0;
+}
+
+
+
+/*********************************************************************/
+
+struct inflight_nvme_cmd_val {
+	__u64 ts;
+	__u64 kseq;
+	__u32 nsid;
+    __u32 qid;          /* qid as the kaitrace probe reports it: mq_hctx->queue_num + 1, or 0 for the admin queue */
+    __s32 cid;          /* full command_id from setup */
+	char  disk[DISKNAME_SZ];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, HASH_SIZE);
+	__type(key, __u64);           /* struct request pointer */
+	__type(value, struct inflight_nvme_cmd_val);
+} inflight_nvme_cmd SEC(".maps");
+
+__u64 next_kseq_nvme_cmd;
+
+SEC("tp_btf/nvme_setup_cmd")
+int BPF_PROG(nvme_setup, struct request *req, struct nvme_command *cmd)
+{
+	if (!req || !cmd)
+		return 0;
+
+    const __u32 tid = get_tid();
+    const __u32 pid = get_pid();
+	struct gendisk *d = BPF_CORE_READ(req, q, disk);
+    __u32 qid = 0;
+    __s32 cid;
+	
+    //TODO: Kaitrace was filtering by opcode NVME_OP_WRITE or NVME_OP_READ
+
+	__u64 now = bpf_ktime_get_ns();
+	__u64 key = (__u64)(unsigned long)req;
+	struct inflight_nvme_cmd_val val = {};
+	val.ts = now;
+	val.kseq = __sync_fetch_and_add(&next_kseq_nvme_cmd, 1);
+	val.nsid = BPF_CORE_READ(cmd, common.nsid);
+    
+    if (d) {
+        bpf_probe_read_kernel_str(val.disk, DISKNAME_SZ, d->disk_name);
+        //TODO: added 1 to match current behavior in KaiTrace
+        qid = (BPF_CORE_READ(req, mq_hctx, queue_num) + 1);
+    }
+    cid = BPF_CORE_READ(cmd, common.command_id);
+    
+    val.qid = qid;
+    // TODO: in Kaitrace it was BPF_CORE_READ(req, tag);
+    val.cid = cid;
+	if (bpf_map_update_elem(&inflight_nvme_cmd, &key, &val, BPF_ANY)) {
+		logerr("failed to add key to inflight_nvme_cmd in tp_btf/nvme_setup_cmd event");
+        return 0;
+    }
+
+	struct tp_cmd_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e) {
+        logerr("failed to alloc tp_btf/nvme_setup_cmd event");
+        bpf_map_delete_elem(&inflight_nvme_cmd, &key);
+		return 0;
+	}
+	e->ev_type = NVME_IO_EVENT2_CMD;
+	e->ts = now;
+	e->nvme_opcode = BPF_CORE_READ(cmd, common.opcode);
+	e->nsid = val.nsid;
+	e->kseq = val.kseq;
+	e->slba = 0;
+	e->nlb_zero = 0;
+	e->control = 0;
+	e->dsm_nr = 0;
+	e->dsm_attr = 0;
+	e->geom = GEOM_NONE;
+	switch (e->nvme_opcode) {
+        case NVME_OP_WRITE:
+        case NVME_OP_READ:
+        case NVME_OP_WRITE_UNCOR:
+        case NVME_OP_COMPARE:
+        case NVME_OP_WRITE_ZEROES:
+        case NVME_OP_VERIFY:
+        case NVME_OP_ZONE_APPEND:
+            e->slba = BPF_CORE_READ(cmd, rw.slba);
+            e->nlb_zero = BPF_CORE_READ(cmd, rw.length);
+            e->control = BPF_CORE_READ(cmd, rw.control);
+            e->geom = GEOM_RANGE;
+            break;
+        case NVME_OP_DSM:
+            e->dsm_nr = BPF_CORE_READ(cmd, dsm.nr);
+            e->dsm_attr = BPF_CORE_READ(cmd, dsm.attributes);
+            e->geom = GEOM_DSM;
+            break;
+        default:
+            break;
+	}
+	e->qid = qid; 
+	e->cid = cid;
+    __builtin_memset(e->disk, 0, sizeof(e->disk));
+    if (d)
+        bpf_probe_read_kernel_str(e->disk, DISKNAME_SZ, d->disk_name);
+    e->tid = tid;
+    e->tgid = pid;
+    get_ctx(tid, pid, &e->c);
+    
+	bpf_ringbuf_submit(e, 0);
+	return 0;
+}
+
+SEC("tp_btf/nvme_complete_rq")
+int BPF_PROG(nvme_complete, struct request *req)
+{
+	if (!req)
+		return 0;
+    
+	__u64 key = (__u64)(unsigned long)req;
+	struct inflight_nvme_cmd_val *v = bpf_map_lookup_elem(&inflight_nvme_cmd, &key);
+	if (!v)
+		return 0;
+
+    __u64 now = bpf_ktime_get_ns();
+	struct tp_cmp_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+	if (!e) {
+		logerr("failed to alloc tp_btf/nvme_complete_rq event");
+		bpf_map_delete_elem(&inflight_nvme_cmd, &key);
+		return 0;
+	}
+	e->ev_type = NVME_IO_EVENT2_CMP;
+	e->ts = now;
+	e->lat_ns = now - v->ts;
+	e->kseq = v->kseq;
+	e->nsid = v->nsid;
+	__builtin_memcpy(e->disk, v->disk, sizeof(e->disk));
+    e->qid = v->qid; 
+    e->cid = v->cid;
+	/* struct nvme_request is the driver pdu directly after the request;
+	 * go via a scalar address (trusted-ptr arithmetic is prohibited) with a
+	 * CO-RE-relocated struct size. */
+	__u64 pdu = (__u64)(unsigned long)req + bpf_core_type_size(struct request);
+	e->status = BPF_CORE_READ((struct nvme_request *)pdu, status);
+    e->result = BPF_CORE_READ((struct nvme_request *)pdu, result.u64); //little endian, thus no conversion needed on x86-64 or arm64
+	e->retries = BPF_CORE_READ((struct nvme_request *)pdu, retries);
+    __builtin_memset(e->_pad, 0, sizeof(e->_pad));
+    
+	bpf_ringbuf_submit(e, 0);
+	bpf_map_delete_elem(&inflight_nvme_cmd, &key);
+	return 0;
 }
 
 

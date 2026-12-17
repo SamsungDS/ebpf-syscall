@@ -432,6 +432,35 @@ static int handle_event(
                     e->c.idx, e->c.wid, e->c.in_op, e->c.op, e->c.src_rank);
             }
             break;
+            
+        case NVME_IO_EVENT2_CMD:
+            if (sz >= sizeof(struct tp_cmd_event)) {
+                const struct tp_cmd_event *e = data;
+                fprintf(minfo->jsonl_fd,
+                    "{\"event_type\": \"nvme_io_cmd\", \"ts_setup\": %llu, "
+                    "\"disk\": \"%s\", \"qid\": %d, \"cid\": %d, "
+                    "\"opcode\": %u, \"nsid\": %u, \"slba\": %llu, \"nlb\": %u, "
+                    "\"tid\": %u, \"tgid\": %u, "
+                    "\"in_getitem\": %u, \"idx\": %lld, \"worker_id\": %lld, \"in_op\": %u, "
+                    "\"op_id\": %lld, \"kseq\": %llu, \"src_rank\": %lld}\n",
+                    e->ts, e->disk, e->qid, e->cid, e->nvme_opcode,
+                    e->nsid, e->slba, e->nlb_zero, e->tid, e->tgid, e->c.in_getitem,
+                    e->c.idx, e->c.wid, e->c.in_op, e->c.op, e->kseq, e->c.src_rank);
+            }
+            break;
+        case NVME_IO_EVENT2_CMP:
+            if (sz >= sizeof(struct tp_cmp_event)) {
+                const struct tp_cmp_event *e = data;
+                fprintf(minfo->jsonl_fd,
+                    "{\"event_type\": \"nvme_io_cmp\", \"ts_complete\": %llu, \"lat_ns\": %llu, "
+                    "\"disk\": \"%s\", \"qid\": %d, \"cid\": %d, \"nsid\": %u, "
+                    "\"status\": %u, \"result\": %llu, \"retries\": %u, "
+                    "\"kseq\": %llu}\n",
+                    e->ts, e->lat_ns, e->disk, e->qid, e->cid, 
+                    e->nsid, e->status, e->result, e->retries, e->kseq);
+            }
+            break;
+            
         default:
             fprintf(stderr, "%s: invalid event %u received\n", 
                             MSG_ERR_PREFIX, ev_type);
