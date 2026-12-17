@@ -140,8 +140,7 @@ struct ra_event {
 
 /***********************************************************************/
 
-#define NVME_IO_EVENT2_CMD 7
-#define NVME_IO_EVENT2_CMP 8
+#define NVME_IO_EVENT2_CMP 7
 
 /* NVM command set opcodes that the decoder treats by name.  The read
  * and write family carries an LBA range in rw.slba and rw.length.
@@ -164,40 +163,29 @@ struct ra_event {
 #define GEOM_RANGE 1   /* slba and nlb are the command's LBA range */
 #define GEOM_DSM   2   /* dsm_nr and dsm_attr are valid; no single range */
 
-struct tp_cmd_event {
-	__u32 ev_type;      /* NVME_IO_EVENT2_CMD */
-	__u32 nsid;
-	__u64 ts;
-	__u64 slba;         /* rw.slba (0 for non-rw commands) */
-	__u32 nlb_zero;     /* rw.length (zero-based) */
-	__u32 qid;          /* mq_hctx->queue_num + 1, or 0 for the admin queue */
-	__s32 cid;          /* cmd->common.command_id. The driver builds it as (genctr << 12) | req->tag. */
-	__u8  nvme_opcode;
-	__u8  geom;         /* GEOM_* */
-	__u16 control;      /* rw.control, CPU order; valid when geom == GEOM_RANGE */
-	char  disk[DISKNAME_SZ];     /* req->q->disk->disk_name, e.g. nvme1n1 */
-	__u64 kseq;         /* per-capture command number assigned at setup */
-	__u32 dsm_nr;       /* zero-based descriptor count; valid for GEOM_DSM */
-	__u32 dsm_attr;     /* DSM attributes; bit 2 is deallocate */
-    
-    __u32 tid;
-    __u32 tgid;
-    struct ctx_stamp c;
-};
-
 struct tp_cmp_event {
 	__u32 ev_type;      /* NVME_IO_EVENT2_CMP */
 	__u32 status;       /* nvme_request status (0 = success) */
-	__u64 ts;
-	__u64 lat_ns;
-    __u64 kseq;         /* the setup record this completion belongs to */
+	__u64 ts;           /* time at cmd completion */
+    __u64 ts_setup;     /* time at cmd setup */
+	__u64 lat_ns;       /* latency (execution duration) */
+    __u64 slba;         /* rw.slba (0 for non-rw commands) */
     __u64 result;
-	__u32 qid;          /* mq_hctx->queue_num + 1, or 0 for the admin queue */
+	struct ctx_stamp c;
+    __u32 nlb_zero;     /* rw.length (zero-based) */
+    __u32 qid;          /* mq_hctx->queue_num + 1, or 0 for the admin queue */
+    __u32 nsid;
 	__s32 cid;          /* cmd->common.command_id. The driver builds it as (genctr << 12) | req->tag. */
-	__u32 nsid;
+    __u32 dsm_nr;       /* zero-based descriptor count; valid for GEOM_DSM */
+	__u32 dsm_attr;     /* DSM attributes; bit 2 is deallocate */
+    __u32 tid;
+    __u32 tgid;
+    __u16 control;      /* rw.control, CPU order; valid when geom == GEOM_RANGE */
+    __u8  nvme_opcode;
+    __u8  geom;         /* GEOM_* */
 	__u8  retries;      /* nvme_request.retries at completion */
 	__u8  _pad[3];
-	char  disk[DISKNAME_SZ];
+	char  disk[DISKNAME_SZ];  /* req->q->disk->disk_name, e.g. nvme1n1 */
 };
 
 #endif /* HLA_STRUCT_TYPES__H */

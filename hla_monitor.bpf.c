@@ -1368,12 +1368,22 @@ int on_nvme_setup_cmd(struct trace_event_raw_nvme_setup_cmd *ctx)
 /*********************************************************************/
 
 struct inflight_nvme_cmd_val {
-	__u64 ts;
-	__u64 kseq;
+	__u64 ts_setup;
+    __u64 slba;
+    struct ctx_stamp c;
 	__u32 nsid;
     __u32 qid;          /* qid as the kaitrace probe reports it: mq_hctx->queue_num + 1, or 0 for the admin queue */
     __s32 cid;          /* full command_id from setup */
-	char  disk[DISKNAME_SZ];
+    __u32 nlb_zero;
+    __u32 dsm_nr;
+    __u32 dsm_attr;
+    __u32 tid;
+    __u32 tgid;
+    __u16 control;
+    __u8  nvme_opcode;
+    __u8  geom;
+    __u8  _pad[4];
+    char  disk[DISKNAME_SZ];
 };
 
 struct {
@@ -1382,8 +1392,6 @@ struct {
 	__type(key, __u64);           /* struct request pointer */
 	__type(value, struct inflight_nvme_cmd_val);
 } inflight_nvme_cmd SEC(".maps");
-
-__u64 next_kseq_nvme_cmd;
 
 SEC("tp_btf/nvme_setup_cmd")
 int BPF_PROG(nvme_setup, struct request *req, struct nvme_command *cmd)
@@ -1394,51 +1402,27 @@ int BPF_PROG(nvme_setup, struct request *req, struct nvme_command *cmd)
     const __u32 tid = get_tid();
     const __u32 pid = get_pid();
 	struct gendisk *d = BPF_CORE_READ(req, q, disk);
-    __u32 qid = 0;
-    __s32 cid;
 	
     //TODO: Kaitrace was filtering by opcode NVME_OP_WRITE or NVME_OP_READ
 
 	__u64 now = bpf_ktime_get_ns();
 	__u64 key = (__u64)(unsigned long)req;
 	struct inflight_nvme_cmd_val val = {};
-	val.ts = now;
-	val.kseq = __sync_fetch_and_add(&next_kseq_nvme_cmd, 1);
+	val.ts_setup = now;
 	val.nsid = BPF_CORE_READ(cmd, common.nsid);
     
+    val.qid = 0;
     if (d) {
         bpf_probe_read_kernel_str(val.disk, DISKNAME_SZ, d->disk_name);
         //TODO: added 1 to match current behavior in KaiTrace
-        qid = (BPF_CORE_READ(req, mq_hctx, queue_num) + 1);
+        val.qid = (BPF_CORE_READ(req, mq_hctx, queue_num) + 1);
     }
-    cid = BPF_CORE_READ(cmd, common.command_id);
     
-    val.qid = qid;
     // TODO: in Kaitrace it was BPF_CORE_READ(req, tag);
-    val.cid = cid;
-	if (bpf_map_update_elem(&inflight_nvme_cmd, &key, &val, BPF_ANY)) {
-		logerr("failed to add key to inflight_nvme_cmd in tp_btf/nvme_setup_cmd event");
-        return 0;
-    }
-
-	struct tp_cmd_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
-	if (!e) {
-        logerr("failed to alloc tp_btf/nvme_setup_cmd event");
-        bpf_map_delete_elem(&inflight_nvme_cmd, &key);
-		return 0;
-	}
-	e->ev_type = NVME_IO_EVENT2_CMD;
-	e->ts = now;
-	e->nvme_opcode = BPF_CORE_READ(cmd, common.opcode);
-	e->nsid = val.nsid;
-	e->kseq = val.kseq;
-	e->slba = 0;
-	e->nlb_zero = 0;
-	e->control = 0;
-	e->dsm_nr = 0;
-	e->dsm_attr = 0;
-	e->geom = GEOM_NONE;
-	switch (e->nvme_opcode) {
+    val.cid = BPF_CORE_READ(cmd, common.command_id);
+    
+	val.nvme_opcode = BPF_CORE_READ(cmd, common.opcode);
+	switch (val.nvme_opcode) {
         case NVME_OP_WRITE:
         case NVME_OP_READ:
         case NVME_OP_WRITE_UNCOR:
@@ -1446,29 +1430,27 @@ int BPF_PROG(nvme_setup, struct request *req, struct nvme_command *cmd)
         case NVME_OP_WRITE_ZEROES:
         case NVME_OP_VERIFY:
         case NVME_OP_ZONE_APPEND:
-            e->slba = BPF_CORE_READ(cmd, rw.slba);
-            e->nlb_zero = BPF_CORE_READ(cmd, rw.length);
-            e->control = BPF_CORE_READ(cmd, rw.control);
-            e->geom = GEOM_RANGE;
+            val.slba = BPF_CORE_READ(cmd, rw.slba);
+            val.nlb_zero = BPF_CORE_READ(cmd, rw.length);
+            val.control = BPF_CORE_READ(cmd, rw.control);
+            val.geom = GEOM_RANGE;
             break;
         case NVME_OP_DSM:
-            e->dsm_nr = BPF_CORE_READ(cmd, dsm.nr);
-            e->dsm_attr = BPF_CORE_READ(cmd, dsm.attributes);
-            e->geom = GEOM_DSM;
+            val.dsm_nr = BPF_CORE_READ(cmd, dsm.nr);
+            val.dsm_attr = BPF_CORE_READ(cmd, dsm.attributes);
+            val.geom = GEOM_DSM;
             break;
         default:
             break;
 	}
-	e->qid = qid; 
-	e->cid = cid;
-    __builtin_memset(e->disk, 0, sizeof(e->disk));
-    if (d)
-        bpf_probe_read_kernel_str(e->disk, DISKNAME_SZ, d->disk_name);
-    e->tid = tid;
-    e->tgid = pid;
-    get_ctx(tid, pid, &e->c);
+    val.tid = tid;
+    val.tgid = pid;
+    get_ctx(tid, pid, &(val.c));
+
+	if (bpf_map_update_elem(&inflight_nvme_cmd, &key, &val, BPF_ANY)) {
+		logerr("failed to add key to inflight_nvme_cmd in tp_btf/nvme_setup_cmd event");
+    }
     
-	bpf_ringbuf_submit(e, 0);
 	return 0;
 }
 
@@ -1492,8 +1474,7 @@ int BPF_PROG(nvme_complete, struct request *req)
 	}
 	e->ev_type = NVME_IO_EVENT2_CMP;
 	e->ts = now;
-	e->lat_ns = now - v->ts;
-	e->kseq = v->kseq;
+	e->lat_ns = now - v->ts_setup;
 	e->nsid = v->nsid;
 	__builtin_memcpy(e->disk, v->disk, sizeof(e->disk));
     e->qid = v->qid; 
@@ -1505,8 +1486,19 @@ int BPF_PROG(nvme_complete, struct request *req)
 	e->status = BPF_CORE_READ((struct nvme_request *)pdu, status);
     e->result = BPF_CORE_READ((struct nvme_request *)pdu, result.u64); //little endian, thus no conversion needed on x86-64 or arm64
 	e->retries = BPF_CORE_READ((struct nvme_request *)pdu, retries);
-    __builtin_memset(e->_pad, 0, sizeof(e->_pad));
+    e->ts_setup = v->ts_setup;
+    e->nvme_opcode = v->nvme_opcode;
+    e->geom        = v->geom;
+    e->slba        = v->slba;
+    e->nlb_zero    = v->nlb_zero;
+    e->control     = v->control;
+    e->dsm_nr      = v->dsm_nr;
+    e->dsm_attr    = v->dsm_attr;
+    e->tid         = v->tid;
+    e->tgid        = v->tgid;
+    e->c           = v->c;
     
+    __builtin_memset(e->_pad, 0, sizeof(e->_pad));
 	bpf_ringbuf_submit(e, 0);
 	bpf_map_delete_elem(&inflight_nvme_cmd, &key);
 	return 0;
