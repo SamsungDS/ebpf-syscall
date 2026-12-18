@@ -156,17 +156,62 @@ A request was put back on the queue.  Same identification fields as
 .BR block_io .
 .TP
 .B nvme_io
-One NVMe read or write command built by the driver.  Other commands, such as
-flush or admin commands, are not recorded.  The monitor does not filter these
-records by process or by device: it reports every read and write that any
-process sends to any NVMe device.  Fields include the disk name, the
-controller ID, the queue ID, the command ID, the opcode, the namespace ID, the
-start LBA and the length in logical blocks.  Fields for completion data
-.RB ( ts_complete ,
-.BR status ,
-.BR result ,
-.BR retries )
-are part of the record layout, but this version always writes 0 in them.
+One NVMe command, written when the driver completes it.  The monitor stores
+the command at setup and writes a single record at completion, so every record
+describes a command that finished.  A command that never completes while the
+monitor runs produces no record.
+.IP
+.B ts_setup
+is the time the driver built the command,
+.B ts_complete
+the time it completed, and
+.B lat_ns
+the difference between them.
+.B disk
+is the kernel disk name, for example
+.BR nvme0n1 ,
+and
+.B ctrl_id
+is the NVMe controller instance (\-1 if unknown).
+.B qid
+is 0 for the admin queue, and otherwise the hardware queue number counted from
+1.
+.B cid
+is the command ID that the driver put in the command; its upper bits hold a
+generation counter, so it is not the bare block-layer tag.
+.B opcode
+and
+.B nsid
+are the NVMe opcode and namespace ID.
+.B status
+is the NVMe completion status (0 is success),
+.B result
+the first eight bytes of the completion result, and
+.B retries
+the retry count of the request.
+.IP
+.B slba
+and
+.B nlb
+are filled for the read and write family of commands.  They are 0 for other
+commands.
+.B nlb
+is the NVMe length field, which counts logical blocks from zero: the command
+moves
+.B nlb
++ 1 blocks.  A consumer must use the namespace block size, which is not
+recorded, to turn this into bytes.
+.IP
+Records are not limited to the tracked processes: a command is kept if its disk
+is in the capture scope, whoever issued it.  If no scope is active, every
+command is recorded, including flush and admin commands.  Once a scope is
+active, admin commands, which have no disk, are dropped.  See
+.BR "CAPTURE SCOPE" .
+For
+.B tid
+and
+.B tgid
+see below.
 .TP
 .B error_msg
 A message from the BPF programs, for example a ring-buffer reservation that
@@ -191,8 +236,11 @@ context:
 Thread and process ID of the task that was running when the probe fired.  For
 .B block_io
 the probe that records them is the one at the issue of the request, so they
-identify the issuer even though the record is written at completion.  For a
-page-cache event they identify the task that caused it.
+identify the issuer even though the record is written at completion.  The same
+holds for
+.BR nvme_io :
+they are taken at command setup.  For a page-cache event they identify the task
+that caused it.
 .TP
 .B in_getitem
 1 if a dataset-item marker was active in this thread, else 0.
@@ -218,9 +266,14 @@ from the first such call, so events that occur before it are not filtered.
 Block completions happen in interrupt context and cannot be attributed to a
 process by the monitor.  Device scope is the main way to keep unrelated
 traffic out of the capture.  Keep in mind that all NVMe namespaces share one
-device major number, so a device scope can admit more than one namespace.
+device major number, and a device scope admits every device with that major
+number.  A scope on one NVMe disk therefore also admits the other namespaces
+of the machine.
+.PP
 .B nvme_io
-records are not subject to this scope in this version.
+records follow the device scope, but they are not limited to the tracked
+processes.  Commands that other processes, or kernel threads such as writeback,
+send to an admitted disk are recorded too.
 .SH REQUIREMENTS
 .IP \(bu 2
 Root privileges, or the capabilities to load BPF programs and to attach
