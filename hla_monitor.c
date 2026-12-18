@@ -339,7 +339,6 @@ static int handle_event(
     size_t sz)
 {
     struct monitor_info *minfo = (struct monitor_info *)ctx;
-    unsigned int ev_type = *(const unsigned int *)data;
     
     if (minfo == NULL ||
         minfo->jsonl_fd == NULL ||
@@ -349,6 +348,7 @@ static int handle_event(
         return 0;
     }
     
+    unsigned int ev_type = *(const unsigned int *)data;
     switch (ev_type) { 
         case WB_DIRTY_EVENT:
             if (sz >= sizeof(struct wb_dirty_event)) {
@@ -535,6 +535,28 @@ int setup_so_uprobes(struct monitor_info *minfo)
     return 0;
 }
 
+static void destroy_so_uprobes(struct monitor_info *minfo)
+{
+    if (minfo == NULL) {
+        return;
+    }
+    
+    bpf_link__destroy(minfo->so_getitem_enter_link);
+    bpf_link__destroy(minfo->so_set_rank_link);
+    bpf_link__destroy(minfo->so_scope_dev_link);
+    bpf_link__destroy(minfo->so_scope_inode_link);
+    bpf_link__destroy(minfo->so_op_exit_link);
+    bpf_link__destroy(minfo->so_op_enter_link);
+    bpf_link__destroy(minfo->so_getitem_exit_link);
+    minfo->so_getitem_enter_link = NULL;
+    minfo->so_set_rank_link = NULL;
+    minfo->so_scope_dev_link = NULL;
+    minfo->so_scope_inode_link = NULL;
+    minfo->so_op_exit_link = NULL;
+    minfo->so_op_enter_link = NULL;
+    minfo->so_getitem_exit_link = NULL;
+}
+
 /* returns 0 for success, cleans mess up in case of failure */
 int setup_monitor(struct monitor_info *minfo)
 {
@@ -595,10 +617,8 @@ int setup_monitor(struct monitor_info *minfo)
     }
     
     if (setup_so_uprobes(minfo) != 0) {
-        bpf_link__destroy(minfo->so_getitem_enter_link);
-        bpf_link__destroy(minfo->so_set_rank_link);
-        minfo->so_getitem_enter_link = NULL;
-        minfo->so_set_rank_link = NULL;
+        fprintf(stderr, "%s: BPF uprobes setup failed\n", MSG_ERR_PREFIX); 
+        destroy_so_uprobes(minfo);
         hla_monitor_bpf__destroy(minfo->skel);
         minfo->skel = NULL;
         return 3;
@@ -608,6 +628,7 @@ int setup_monitor(struct monitor_info *minfo)
         handle_event, minfo, NULL);
     if (!minfo->rb) { 
         fprintf(stderr, "%s: BPF ringbuf failed\n", MSG_ERR_PREFIX); 
+        destroy_so_uprobes(minfo);
         hla_monitor_bpf__destroy(minfo->skel); 
         minfo->skel = NULL;
         return 2; 
@@ -617,6 +638,8 @@ int setup_monitor(struct monitor_info *minfo)
         handle_errstr, minfo) < 0) {
         fprintf(stderr, "%s: BPF ringbuf failed\n", MSG_ERR_PREFIX); 
         ring_buffer__free(minfo->rb);
+        minfo->rb = NULL
+        destroy_so_uprobes(minfo);
         hla_monitor_bpf__destroy(minfo->skel); 
         minfo->skel = NULL;
         return 2; 
@@ -637,8 +660,7 @@ void teardown_monitor(struct monitor_info *minfo)
     }
     
     ring_buffer__free(minfo->rb);    
-    bpf_link__destroy(minfo->so_getitem_enter_link);
-    bpf_link__destroy(minfo->so_set_rank_link);
+    destroy_so_uprobes(minfo);
     hla_monitor_bpf__destroy(minfo->skel);
 }
 
@@ -717,7 +739,7 @@ int main(
         solib_path = LIBSTORAGE_OVERLAY_MARKER_PATH_DEFAULT;
     }
     
-    struct monitor_info minfo = {0};
+    struct monitor_info minfo = {};
     minfo.solib_path = solib_path;
     minfo.jsonl_fd = jsonl_fd;
     minfo.root_pid = root_pid;

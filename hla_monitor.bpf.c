@@ -675,7 +675,7 @@ static __always_inline __u32 folio_order_of(struct folio *f)
     return 0;   /* layout unknown: report order 0, never a wrong number */
 }
 #else /*VMLINUX_HAS_PG_HEAD*/
-#error "PG_head undefined by Linux Kernel, cannot use folio_order_of()"
+#warning "PG_head undefined by Linux Kernel, cannot use folio_order_of(), defaulting to 0"
 #endif /*VMLINUX_HAS_PG_HEAD*/
 
 // used to store ERR_STR_LEN-char long errors
@@ -1122,7 +1122,11 @@ int BPF_PROG(on_writeback_dirty_folio, struct folio *folio, struct address_space
     e->pad = 0;
     e->ts = bpf_ktime_get_ns();
     e->i_ino = ino;
+#ifdef VMLINUX_HAS_PG_HEAD    
     e->order = folio_order_of(folio);
+#else
+    e->order = 0;
+#endif    
     get_ctx(tid, pid, &e->c);
     bpf_ringbuf_submit(e, 0);
     return 0;
