@@ -634,7 +634,7 @@ int setup_monitor(struct monitor_info *minfo)
         handle_errstr, minfo) < 0) {
         fprintf(stderr, "%s: BPF ringbuf failed\n", MSG_ERR_PREFIX); 
         ring_buffer__free(minfo->rb);
-        minfo->rb = NULL
+        minfo->rb = NULL;
         destroy_so_uprobes(minfo);
         hla_monitor_bpf__destroy(minfo->skel); 
         minfo->skel = NULL;
