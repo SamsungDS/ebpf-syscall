@@ -10,19 +10,21 @@ datarootdir ?= $(prefix)/share
 mandir      ?= $(datarootdir)/man
 INSTALL     ?= install
 
+BUILD_DIR   ?= build
+
 # Use system libbpf if available (libbpf-dev >= 1.0), else fall back to
 # building from source in ./libbpf/
 LIBBPF_SYSTEM := $(shell pkg-config --exists libbpf 2>/dev/null && echo yes || echo no)
 
 ifeq ($(LIBBPF_SYSTEM),yes)
-  INCLUDES  = $(shell pkg-config --cflags libbpf) -I.
+  INCLUDES  = $(shell pkg-config --cflags libbpf) -I. -I$(BUILD_DIR)
   LIBS_DIR  =
   LIBS      = $(shell pkg-config --libs libbpf) -lelf -lz
   BPFTOOL   = $(shell command -v bpftool || command -v /usr/sbin/bpftool)
 else
   LIBBPF_DIR     = ./libbpf
   LIBBPF_HDR_DIR = $(LIBBPF_DIR)/install_headers/usr/include
-  INCLUDES       = -I$(LIBBPF_HDR_DIR) -I$(LIBBPF_DIR)/src -I.
+  INCLUDES       = -I$(LIBBPF_HDR_DIR) -I$(LIBBPF_DIR)/src -I. -I$(BUILD_DIR)
   LIBS_DIR       = -L$(LIBBPF_DIR)/src
   LIBS           = -lbpf -lelf -lz
   BPFTOOL        = $(shell command -v bpftool || command -v /usr/sbin/bpftool)
@@ -39,28 +41,21 @@ BPF_CFLAGS = -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH)
 CLANG      = clang
 
 # Targets
-TARGET = syscall_monitor
+MON_HLA_TARGET = hla_monitor
+MON_SYSCALL_TARGET = syscall_monitor
+MON_MMAP_TARGET  = mmap_readamp
+MON_IOU_TARGET  = iouring_monitor
+MON_NVME_TARGET  = nvme_uring_cmd_monitor
+MON_NVMETP_TARGET  = nvme_tp_monitor
+NVMETP_BPF_OBJ = $(BUILD_DIR)/nvme_tp_monitor.bpf.o
 REPLAYER_TARGET = syscall_replayer
-BPF_OBJ = syscall_monitor.bpf.o
-SKEL    = syscall_monitor.skel.h
-
-MMAP_TARGET  = mmap_readamp
-MMAP_BPF_OBJ = mmap_readamp.bpf.o
-MMAP_SKEL    = mmap_readamp.skel.h
-
-IOU_TARGET  = iouring_monitor
-IOU_BPF_OBJ = iouring_monitor.bpf.o
-IOU_SKEL    = iouring_monitor.skel.h
-
-NVME_TARGET  = nvme_uring_cmd_monitor
-NVME_BPF_OBJ = nvme_uring_cmd_monitor.bpf.o
-NVME_SKEL    = nvme_uring_cmd_monitor.skel.h
 
 .PHONY: all clean setup kvio kvio-ir kvio-ir-offline kvio-ir-test \
 	kvio-ir-kani kvio-test kvio-offline install install-tools install-kvio \
-	install-kvio-offline install-kvio-man install-man install-tool-man
+	install-kvio-offline install-kvio-man install-man install-tool-man \
+	$(MON_HLA_TARGET)
 
-all: setup $(TARGET) $(MMAP_TARGET) $(IOU_TARGET) $(NVME_TARGET) $(NVMETP_TARGET) $(REPLAYER_TARGET)
+all: setup $(MON_HLA_TARGET) $(MON_SYSCALL_TARGET) $(MON_MMAP_TARGET) $(MON_IOU_TARGET) $(MON_NVME_TARGET) $(MON_NVMETP_TARGET) $(REPLAYER_TARGET)
 
 setup:
 ifeq ($(LIBBPF_SYSTEM),yes)
@@ -77,48 +72,41 @@ else
 	fi
 endif
 
-$(BPF_OBJ): syscall_monitor.bpf.c vmlinux.h
-	$(CLANG) $(BPF_CFLAGS) $(INCLUDES) -c syscall_monitor.bpf.c -o $@
+$(BUILD_DIR)/libstorage_overlay_marker.so: $(BUILD_DIR)
+	BUILD_DIR=../$(BUILD_DIR) $(MAKE) -C marker
 
-$(SKEL): $(BPF_OBJ)
+$(BUILD_DIR):
+	mkdir -p $@
+
+# Header file dependency management
+-include $(wildcard $(BUILD_DIR)/*.d)
+
+$(BUILD_DIR)/$(MON_HLA_TARGET).o     : | setup $(BUILD_DIR)/$(MON_HLA_TARGET).skel.h
+$(BUILD_DIR)/$(MON_SYSCALL_TARGET).o : | setup $(BUILD_DIR)/$(MON_SYSCALL_TARGET).skel.h
+$(BUILD_DIR)/$(MON_MMAP_TARGET).o    : | setup $(BUILD_DIR)/$(MON_MMAP_TARGET).skel.h
+$(BUILD_DIR)/$(MON_IOU_TARGET).o     : | setup $(BUILD_DIR)/$(MON_IOU_TARGET).skel.h
+$(BUILD_DIR)/$(MON_NVME_TARGET).o    : | setup $(BUILD_DIR)/$(MON_NVME_TARGET).skel.h
+$(BUILD_DIR)/$(MON_NVMETP_TARGET).o  : | setup $(BUILD_DIR)/$(MON_NVMETP_TARGET).skel.h
+
+$(BUILD_DIR)/%.o: %.c | setup $(BUILD_DIR)
+	$(CC) $(CFLAGS) $(INCLUDES) -MMD -MF $(@:.o=.d) -c $< -o $@	
+	
+$(BUILD_DIR)/%.skel.h: $(BUILD_DIR)/%.bpf.o
 	$(BPFTOOL) gen skeleton $< > $@
 
-$(TARGET): syscall_monitor.c $(SKEL)
-	$(CC) $(CFLAGS) $(INCLUDES) syscall_monitor.c $(LIBS_DIR) $(LIBS) -o $@
+$(MON_HLA_TARGET) : $(BUILD_DIR) $(BUILD_DIR)/$(MON_HLA_TARGET)	
+$(BUILD_DIR)/$(MON_HLA_TARGET)    : $(BUILD_DIR)/$(MON_HLA_TARGET).o | $(BUILD_DIR)/libstorage_overlay_marker.so
+$(MON_SYSCALL_TARGET): $(BUILD_DIR)/$(MON_SYSCALL_TARGET).o
+$(MON_MMAP_TARGET)   : $(BUILD_DIR)/$(MON_MMAP_TARGET).o
+$(MON_IOU_TARGET)    : $(BUILD_DIR)/$(MON_IOU_TARGET).o
+$(MON_NVME_TARGET)   : $(BUILD_DIR)/$(MON_NVME_TARGET).o
+$(MON_NVMETP_TARGET) : $(BUILD_DIR)/$(MON_NVMETP_TARGET).o
+
+$(BUILD_DIR)/$(MON_HLA_TARGET) $(MON_SYSCALL_TARGET) $(MON_MMAP_TARGET) $(MON_IOU_TARGET) $(MON_NVME_TARGET) $(MON_NVMETP_TARGET):
+	$(CC) $(CFLAGS) $(INCLUDES) $^ $(LIBS_DIR) $(LIBS) -o $@
 
 $(REPLAYER_TARGET): syscall_replayer.c
-	$(CC) $(CFLAGS) syscall_replayer.c -lcjson -o $@
-
-$(MMAP_BPF_OBJ): mmap_readamp.bpf.c vmlinux.h
-	$(CLANG) $(BPF_CFLAGS) $(INCLUDES) -c mmap_readamp.bpf.c -o $@
-
-$(MMAP_SKEL): $(MMAP_BPF_OBJ)
-	$(BPFTOOL) gen skeleton $< > $@
-
-$(MMAP_TARGET): mmap_readamp.c $(MMAP_SKEL)
-	$(CC) $(CFLAGS) $(INCLUDES) mmap_readamp.c $(LIBS_DIR) $(LIBS) -o $@
-
-$(IOU_BPF_OBJ): iouring_monitor.bpf.c vmlinux.h
-	$(CLANG) $(BPF_CFLAGS) $(INCLUDES) -c iouring_monitor.bpf.c -o $@
-
-$(IOU_SKEL): $(IOU_BPF_OBJ)
-	$(BPFTOOL) gen skeleton $< > $@
-
-$(IOU_TARGET): iouring_monitor.c $(IOU_SKEL)
-	$(CC) $(CFLAGS) $(INCLUDES) iouring_monitor.c $(LIBS_DIR) $(LIBS) -o $@
-
-$(NVME_BPF_OBJ): nvme_uring_cmd_monitor.bpf.c vmlinux.h
-	$(CLANG) $(BPF_CFLAGS) $(INCLUDES) -c nvme_uring_cmd_monitor.bpf.c -o $@
-
-$(NVME_SKEL): $(NVME_BPF_OBJ)
-	$(BPFTOOL) gen skeleton $< > $@
-
-$(NVME_TARGET): nvme_uring_cmd_monitor.c $(NVME_SKEL)
-	$(CC) $(CFLAGS) $(INCLUDES) nvme_uring_cmd_monitor.c $(LIBS_DIR) $(LIBS) -o $@
-
-NVMETP_TARGET  = nvme_tp_monitor
-NVMETP_BPF_OBJ = nvme_tp_monitor.bpf.o
-NVMETP_SKEL    = nvme_tp_monitor.skel.h
+	$(CC) $(CFLAGS) $< -lcjson -o $@
 
 # nvme_core is commonly modular, so its command types are normally absent
 # from vmlinux.h. Mainline configurations can build it in; avoid declaring
@@ -131,23 +119,36 @@ ifeq ($(NVMETP_VMLINUX_HAS_NVME_TYPES),1)
 NVMETP_BPF_CFLAGS += -DNVMETP_VMLINUX_HAS_NVME_TYPES
 endif
 
+# nvme_core is commonly modular, so its command types are normally absent
+# from vmlinux.h. Mainline configurations can build it in; avoid declaring
+# those types twice when the running kernel BTF already contains them.
+VMLINUX_HAS_NVME_TYPES := $(shell \
+	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c 2>/dev/null | \
+	grep -q '^struct nvme_command {' && echo 1)
+ifeq ($(VMLINUX_HAS_NVME_TYPES),1)
+BPF_CFLAGS += -DVMLINUX_HAS_NVME_TYPES
+endif
+
+VMLINUX_HAS_PG_HEAD := $(shell \
+	$(BPFTOOL) btf dump file /sys/kernel/btf/vmlinux format c 2>/dev/null | \
+	grep -q -B2 -A2 'PG_head' && echo 1)
+ifeq ($(VMLINUX_HAS_PG_HEAD),1)
+BPF_CFLAGS += -DVMLINUX_HAS_PG_HEAD
+endif
+
 $(NVMETP_BPF_OBJ): nvme_tp_monitor.bpf.c vmlinux.h
 	$(CLANG) $(NVMETP_BPF_CFLAGS) $(INCLUDES) -c nvme_tp_monitor.bpf.c -o $@
-
-$(NVMETP_SKEL): $(NVMETP_BPF_OBJ)
-	$(BPFTOOL) gen skeleton $< > $@
-
-$(NVMETP_TARGET): nvme_tp_monitor.c $(NVMETP_SKEL)
-	$(CC) $(CFLAGS) $(INCLUDES) nvme_tp_monitor.c $(LIBS_DIR) $(LIBS) -o $@
+$(BUILD_DIR)/%.bpf.o: %.bpf.c | setup $(BUILD_DIR) vmlinux.h
+	$(CLANG) $(BPF_CFLAGS) -MMD -MF $(@:.o=.d) $(INCLUDES) -c $< -o $@
 
 # NVMe passthrough workload generator (firing test for the monitor's
 # completion probe on hosts with no LMCache stack). Needs liburing-dev;
 # not part of 'all' so the monitors build without it.
 nvme_uring_cmd_smoke: nvme_uring_cmd_smoke.c
-	$(CC) $(CFLAGS) nvme_uring_cmd_smoke.c -luring -o $@
+	$(CC) $(CFLAGS) $< -luring -o $@
 
 nvme_kv_smoke: nvme_kv_smoke.c
-	$(CC) $(CFLAGS) nvme_kv_smoke.c -luring -o $@
+	$(CC) $(CFLAGS) $< -luring -o $@
 
 # kvio -- KV-cache storage IO tool (project/drive/record/attribute/replay).
 # Its engine-driving commands run LMCache's real raw_block engine, vendored
@@ -162,7 +163,7 @@ KVIO_IR_CRATE = $(KVIO_DIR)/rust/kvio-ir
 KVIO_IR_BIN   = $(KVIO_DIR)/build/kvio-ir
 KVIO_NATIVE_SO = $(firstword $(wildcard \
 	$(KVIO_DIR)/vendor/lmcache/lmcache/lmcache_native*.so))
-KVIO_TRACER = $(NVMETP_TARGET)
+KVIO_TRACER = $(MON_NVMETP_TARGET)
 KVIO_OFFLINE_PY = $(KVIO_DIR)/__init__.py $(KVIO_DIR)/intent.py \
 	$(KVIO_DIR)/release.py
 KVIO_OFFLINE_REPLAY_PY = examples/replay/capture_format.py \
@@ -173,8 +174,8 @@ KVIO_OFFLINE_DOCS = $(KVIO_DIR)/NOTICE $(KVIO_DIR)/README.md \
 	$(KVIO_DIR)/bank-local-result.example.json \
 	$(KVIO_DIR)/offline-capture-v1.example.jsonl
 
-INSTALL_PROGRAMS = $(TARGET) $(REPLAYER_TARGET) $(MMAP_TARGET) \
-	$(IOU_TARGET) $(NVME_TARGET) $(NVMETP_TARGET)
+INSTALL_PROGRAMS = $(MON_HLA_TARGET) $(MON_SYSCALL_TARGET) $(REPLAYER_TARGET) $(MON_MMAP_TARGET) \
+	$(MON_IOU_TARGET) $(MON_NVME_TARGET) $(MON_NVMETP_TARGET)
 KVIO_INSTALL_ROOT = $(libexecdir)/ebpf-syscall
 MANPAGES = $(wildcard man/*.1)
 TOOL_MANPAGES = $(filter-out man/kvio.1,$(MANPAGES))
@@ -275,7 +276,7 @@ install-kvio: install-kvio-man
 		exit 1; \
 	}
 	@test -x "$(KVIO_TRACER)" || { \
-		echo "ERROR: $(NVMETP_TARGET) is not built; run 'make all' first."; \
+		echo "ERROR: $(MON_NVMETP_TARGET) is not built; run 'make all' first."; \
 		exit 1; \
 	}
 	$(INSTALL) -d "$(DESTDIR)$(bindir)" \
@@ -327,7 +328,7 @@ install-kvio: install-kvio-man
 	$(INSTALL) -m 755 "$(KVIO_NATIVE_SO)" \
 		"$(DESTDIR)$(KVIO_INSTALL_ROOT)/tools/kvio/vendor/lmcache/lmcache/"
 	$(INSTALL) -m 755 "$(KVIO_TRACER)" \
-		"$(DESTDIR)$(KVIO_INSTALL_ROOT)/$(NVMETP_TARGET)"
+		"$(DESTDIR)$(KVIO_INSTALL_ROOT)/$(MON_NVMETP_TARGET)"
 	ln -sfn "$(KVIO_INSTALL_ROOT)/tools/kvio/kvio" \
 		"$(DESTDIR)$(bindir)/kvio"
 
@@ -348,7 +349,7 @@ install-kvio-offline: install-kvio-man
 		exit 1; \
 	}
 	@test -x "$(KVIO_TRACER)" || { \
-		echo "ERROR: $(NVMETP_TARGET) is not built; run 'make all' first."; \
+		echo "ERROR: $(MON_NVMETP_TARGET) is not built; run 'make all' first."; \
 		exit 1; \
 	}
 	$(INSTALL) -d "$(DESTDIR)$(bindir)" \
@@ -368,7 +369,7 @@ install-kvio-offline: install-kvio-man
 	$(INSTALL) -m 755 "$(KVIO_IR_BIN)" \
 		"$(DESTDIR)$(KVIO_INSTALL_ROOT)/tools/kvio/build/kvio-ir"
 	$(INSTALL) -m 755 "$(KVIO_TRACER)" \
-		"$(DESTDIR)$(KVIO_INSTALL_ROOT)/$(NVMETP_TARGET)"
+		"$(DESTDIR)$(KVIO_INSTALL_ROOT)/$(MON_NVMETP_TARGET)"
 	ln -sfn "$(KVIO_INSTALL_ROOT)/tools/kvio/kvio" \
 		"$(DESTDIR)$(bindir)/kvio"
 
@@ -418,11 +419,9 @@ install-deps:
 	fi
 
 clean:
-	rm -f $(TARGET) $(REPLAYER_TARGET) $(BPF_OBJ) $(SKEL) vmlinux.h
-	rm -f $(MMAP_TARGET) $(MMAP_BPF_OBJ) $(MMAP_SKEL)
-	rm -f $(IOU_TARGET) $(IOU_BPF_OBJ) $(IOU_SKEL)
-	rm -f $(NVME_TARGET) $(NVME_BPF_OBJ) $(NVME_SKEL)
-	rm -f $(NVMETP_TARGET) $(NVMETP_BPF_OBJ) $(NVMETP_SKEL) nvme_uring_cmd_smoke nvme_kv_smoke
+	rm -rf $(BUILD_DIR)
+	rm -f vmlinux.h 
+	rm -f $(MON_SYSCALL_TARGET) $(MON_HLA_TARGET) $(MON_MMAP_TARGET) $(MON_IOU_TARGET) $(MON_NVME_TARGET) $(MON_NVMETP_TARGET) $(REPLAYER_TARGET) nvme_uring_cmd_smoke nvme_kv_smoke
 	rm -f kvio
 	rm -rf $(KVIO_DIR)/build $(KVIO_CRATE)/target $(KVIO_IR_CRATE)/target
 	rm -f $(KVIO_DIR)/vendor/lmcache/lmcache/lmcache_native*.so
