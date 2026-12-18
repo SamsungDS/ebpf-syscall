@@ -1,0 +1,334 @@
+.\" SPDX-License-Identifier: Apache-2.0
+.TH HLA_MONITOR 1 "December 2026" "ebpf-syscall" "User Commands"
+.SH NAME
+hla_monitor \- capture storage events of a process tree and tag them with
+high-level application markers
+.SH SYNOPSIS
+.B hla_monitor
+.BR \-\-root_pid " PID"
+.RB [ \-\-jsonl " PATH" ]
+.RB [ \-\-marker_so " PATH" ]
+.br
+.B hla_monitor
+.BR \-h " | " \-\-help
+.SH DESCRIPTION
+.B hla_monitor
+watches the storage IO of one process and all of its descendants, and writes
+one JSON object per event to a file.  Each event records what happened at one
+layer of the Linux storage stack: page cache, readahead, writeback, block
+layer or NVMe driver.
+.PP
+The monitor also attaches uprobes to a small marker library,
+.BR libstorage_overlay_marker.so .
+An application that loads this library (for example an instrumented Python
+data loader) calls its functions to say what it is doing:
+which dataset item it is reading, which checkpoint operation it is
+running, and which rank it belongs to.  The monitor copies the identifiers
+from the most recent marker of the same thread into each event.  A consumer
+can then join a kernel event to the application operation that caused it.
+.SH OPTIONS
+.TP
+.BI \-\-root_pid " pid"
+Required.  Process ID of the root of the tree to watch.  The monitor tracks
+this process and every process that it forks afterwards.  A process that was
+already running before the monitor started, and that is not a descendant of
+the root, is not tracked.
+.TP
+.BI \-\-jsonl " path"
+Write event records to
+.IR path .
+An existing file is truncated.  The default is
+.IR ./hla_monitor_log.jsonl .
+.TP
+.BI \-\-marker_so " path"
+Path of the marker library that the uprobes attach to.  If this option is not
+given, the monitor uses the environment variable
+.BR STORAGE_OVERLAY_MARKER_PATH .
+If that is not set either, it uses
+.IR ./build/libstorage_overlay_marker.so .
+The instrumented high-level app must load the same library file.
+.TP
+.BR \-h ", " \-\-help
+Print a short usage message and exit.
+.SH OPERATION
+After the probes are attached, the monitor writes a
+.B sidecar_ready
+record to standard output.  A launcher can wait for this record before it
+starts the workload.
+.PP
+The monitor stops when it receives SIGINT or SIGTERM, or when the root process
+exits.  In the second case it first reads the events that are already queued.
+It then writes the final records (see below) and detaches all probes.
+.PP
+The output is split by stream:
+.TP
+.B standard output
+JSON lines for the launcher:
+.B sidecar_ready
+at the start,
+.B capture_health
+every 5 seconds, and a last
+.BR capture_health .
+.TP
+.B standard error
+Progress, warnings and errors in text form.  Each line starts with
+.BR "hla_monitor INFO" ,
+.BR "hla_monitor WARNING" ,
+or
+.BR "hla_monitor ERROR" .
+.TP
+.B the JSONL file
+All event records, plus
+.B capture_info
+and the
+.B clock_anchor
+and final
+.B capture_health
+records.
+.SH OUTPUT RECORDS
+Every line of the file is one JSON object with an
+.B event_type
+field.  Timestamps are in nanoseconds on the kernel monotonic clock, not wall
+time.  Use the two
+.B clock_anchor
+records to convert them (see below).
+.TP
+.B capture_info
+First record after the start anchor.  It gives the output format name, its
+version, and the page size that the monitor uses to convert page counts into
+bytes.  A reader should check the version before it parses other records.
+.TP
+.B clock_anchor
+Written at the start (\c
+.BR phase :
+.BR start ")"
+and at the end
+.RB ( end ).
+It carries a pair of readings,
+.B realtime_ns
+and
+.BR monotonic_ns ,
+taken one after the other.  The difference between them is the offset between
+wall time and the monotonic timestamps of the events.
+.TP
+.B mmap_fill
+A folio was added to the page cache.  Fields include the inode, the device
+.RB ( s_dev ),
+the page index and the size in bytes.  This is the effect of a page fault, a
+buffered read, or readahead.  It is not issued for direct IO.
+.TP
+.B readahead
+The kernel decided to read ahead.  The
+.B variant
+is
+.B sync
+or
+.BR async ,
+and
+.B nr_pages
+is the number of pages that were requested.  The pages that are actually added
+appear as
+.B mmap_fill
+records.
+.TP
+.B writeback_dirty
+A folio was marked dirty.  Fields include the inode and the size in bytes.
+.TP
+.B block_io
+One block-layer request, written when it completes.  The record carries up to
+five timestamps:
+.BR ts_queue ,
+.BR ts_getrq ,
+.BR ts_insert ,
+.BR ts_issue
+and
+.BR ts_complete .
+A timestamp of 0 means that the monitor did not see that stage.  Other fields
+are the device as
+.IR major:minor ,
+the start sector, the length in sectors and bytes, the
+.B rwbs
+flags string, the error code, and the CPU.  A request is matched to its
+completion by device and sector.
+.TP
+.B block_requeue
+A request was put back on the queue.  Same identification fields as
+.BR block_io .
+.TP
+.B nvme_io
+One NVMe command, written when the driver completes it.  The monitor stores
+the command at setup and writes a single record at completion, so every record
+describes a command that finished.  A command that never completes while the
+monitor runs produces no record.
+.IP
+.B ts_setup
+is the time the driver built the command,
+.B ts_complete
+the time it completed, and
+.B lat_ns
+the difference between them.
+.B disk
+is the kernel disk name, for example
+.BR nvme0n1 ,
+and
+.B ctrl_id
+is the NVMe controller instance (\-1 if unknown).
+.B qid
+is 0 for the admin queue, and otherwise the hardware queue number counted from
+1.
+.B cid
+is the command ID that the driver put in the command; its upper bits hold a
+generation counter, so it is not the bare block-layer tag.
+.B opcode
+and
+.B nsid
+are the NVMe opcode and namespace ID.
+.B status
+is the NVMe completion status (0 is success),
+.B result
+the first eight bytes of the completion result, and
+.B retries
+the retry count of the request.
+.IP
+.B slba
+and
+.B nlb
+are filled for the read and write family of commands.  They are 0 for other
+commands.
+.B nlb
+is the NVMe length field, which counts logical blocks from zero: the command
+moves
+.B nlb
++ 1 blocks.  A consumer must use the namespace block size, which is not
+recorded, to turn this into bytes.
+.IP
+Records are not limited to the tracked processes: a command is kept if its disk
+is in the capture scope, whoever issued it.  If no scope is active, every
+command is recorded, including flush and admin commands.  Once a scope is
+active, admin commands, which have no disk, are dropped.  See
+.BR "CAPTURE SCOPE" .
+For
+.B tid
+and
+.B tgid
+see below.
+.TP
+.B error_msg
+A message from the BPF programs, for example a ring-buffer reservation that
+failed.
+.TP
+.B capture_health
+Counters that tell a reader whether the capture is complete.  They include the
+number of block requests seen and emitted, completions without a matching
+issue, requeues, expired entries, and the number of keys held in each state
+map.  A key count that keeps rising points to a leak, and a count near
+.B max_map_keys
+means that
+.B block_io
+records have stopped.  The last
+.B capture_health
+record in the file describes the whole capture.
+.PP
+Most event records also carry the identity of the task and the application
+context:
+.TP
+.BR tid ", " tgid
+Thread and process ID of the task that was running when the probe fired.  For
+.B block_io
+the probe that records them is the one at the issue of the request, so they
+identify the issuer even though the record is written at completion.  The same
+holds for
+.BR nvme_io :
+they are taken at command setup.  For a page-cache event they identify the task
+that caused it.
+.TP
+.B in_getitem
+1 if a dataset-item marker was active in this thread, else 0.
+.TP
+.BR idx ", " worker_id
+Dataset item index and data loader worker ID of the active item marker.  They
+are 0 when no marker was active.
+.TP
+.BR in_op ", " op_id
+1 if an operation marker (for example a checkpoint) was active, with its
+operation ID.
+.TP
+.B src_rank
+The rank that the process registered through the marker library, or \-1 if it
+registered none.
+.SH CAPTURE SCOPE
+By default the monitor reports every event of the tracked processes.  The
+workload can narrow this through the marker library.  A call that registers a
+device limits block-layer and page-cache events to that device.  A call that
+registers an inode limits page-cache events to that file.  Scope is active
+from the first such call, so events that occur before it are not filtered.
+.PP
+Block completions happen in interrupt context and cannot be attributed to a
+process by the monitor.  Device scope is the main way to keep unrelated
+traffic out of the capture.  Keep in mind that all NVMe namespaces share one
+device major number, and a device scope admits every device with that major
+number.  A scope on one NVMe disk therefore also admits the other namespaces
+of the machine.
+.PP
+.B nvme_io
+records follow the device scope, but they are not limited to the tracked
+processes.  Commands that other processes, or kernel threads such as writeback,
+send to an admitted disk are recorded too.
+.SH REQUIREMENTS
+.IP \(bu 2
+Root privileges, or the capabilities to load BPF programs and to attach
+tracepoints, kprobes and uprobes.
+.IP \(bu 2
+Linux 5.16 or newer.  The monitor checks the kernel version at start and stops
+with an error on older kernels.
+.IP \(bu 2
+BTF information for the running kernel, at
+.IR /sys/kernel/btf/vmlinux .
+The programs attach through BTF and CO-RE, so the monitor needs no kernel
+headers at run time.
+.IP \(bu 2
+The marker library that was built together with the monitor.
+.SH ENVIRONMENT
+.TP
+.B STORAGE_OVERLAY_MARKER_PATH
+Path of the marker library, used when
+.B \-\-marker_so
+is not given.
+.SH FILES
+.TP
+.I ./hla_monitor_log.jsonl
+Default event output.
+.TP
+.I ./build/libstorage_overlay_marker.so
+Default marker library.
+.SH EXIT STATUS
+.TP
+.B 0
+The monitor ran and stopped normally.
+.TP
+.B 1
+The arguments were invalid, the output file could not be opened, or the BPF
+programs or uprobes could not be loaded or attached.  The reason is printed on
+standard error.
+.SH NOTES
+Payload bytes, file names and application data are not recorded, but inode
+numbers, device numbers, exact sectors and timing are.  Review a capture
+before it leaves the machine that produced it.
+.PP
+When the BPF ring buffer is full, the affected events are lost and the BPF
+program reports it through an
+.B error_msg
+record.  Check
+.B errstr_logged
+and
+.B errstr_dropped
+in the last
+.B capture_health
+record.  Non-zero values mean that the BPF programs reported errors, and that
+the capture may be incomplete.
+.SH SEE ALSO
+.BR syscall_monitor (1),
+.BR mmap_readamp (1),
+.BR nvme_tp_monitor (1),
+.BR nvme_uring_cmd_monitor (1),
+.BR iouring_monitor (1)
