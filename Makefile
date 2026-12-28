@@ -31,10 +31,6 @@ endif
 # Compiler flags
 CFLAGS = -g -O2 -Wall -Wextra
 CFLAGS += -I/usr/include/cjson
-# The capture header names the tool commit so a record can be traced to
-# the code that wrote it.
-EBPF_SYSCALL_COMMIT := $(shell git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
-CFLAGS += -DEBPF_SYSCALL_COMMIT=\"$(EBPF_SYSCALL_COMMIT)\"
 BPF_CFLAGS = -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH)
 CLANG      = clang
 
@@ -235,11 +231,6 @@ kvio-ir-kani:
 kvio-test: kvio-ir kvio-ir-test
 	@$(PYTHON) -m py_compile tools/kvio/*.py
 	@$(PYTHON) -m unittest discover -s tests -p 'test_kvio*.py' -v
-
-# Capture a small file workload and replay it; attaches BPF programs,
-# so it runs as root.
-syscall-test: $(TARGET) $(REPLAYER_TARGET)
-	sudo $(PYTHON) -m unittest tests.test_syscall_capture_replay -v
 
 # kvio resolves its helpers relative to its launcher. Keep that source-like
 # layout under libexec and expose only the launcher through bindir.

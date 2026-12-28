@@ -3,7 +3,6 @@
 // Attaches the filemap_fault fentry/fexit programs, runs until Ctrl-C (or --dur N), then dumps the
 // per-file fault counters. Read-amp numerator = fault_bytes (faults * 4 KiB); the logical-bytes
 // denominator comes from the workload (fio iolog / the app), reported separately.
-#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
@@ -12,7 +11,6 @@
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
 #include <dirent.h>
-#include <time.h>
 #include "mmap_readamp.skel.h"
 
 struct file_key {
@@ -62,80 +60,6 @@ struct page_key {
 
 static volatile int stop;
 static void on_sig(int s) { (void)s; stop = 1; }
-
-// Walk a map with batched lookups: iterating a large, sparse hash map one
-// get_next_key at a time scans empty buckets on every call, and the
-// 8 M-entry page table took minutes that way. Kernels without
-// BPF_MAP_LOOKUP_BATCH fall back to the key walk.
-static void map_for_each(int fd, size_t ksz, size_t vsz,
-                         void (*cb)(const void *key, const void *val, void *arg), void *arg)
-{
-    enum { N = 4096 };
-    char *keys = malloc(N * ksz), *vals = malloc(N * vsz);
-    unsigned long long in_batch = 0, out_batch = 0;
-    int first = 1, batch_ok = 1;
-    if (!keys || !vals) { free(keys); free(vals); return; }
-    for (;;) {
-        unsigned int count = N;
-        int err = bpf_map_lookup_batch(fd, first ? NULL : &in_batch, &out_batch, keys, vals, &count, NULL);
-        if (err && errno != ENOENT) {
-            if (first) batch_ok = 0;   // not supported here: walk the keys instead
-            break;
-        }
-        for (unsigned int i = 0; i < count; i++) cb(keys + i * ksz, vals + i * vsz, arg);
-        if (err) break;                // ENOENT: that was the last batch
-        in_batch = out_batch;
-        first = 0;
-    }
-    if (!batch_ok) {
-        char *k = keys, *nk = keys + ksz, *v = vals;
-        int have = 0;
-        while (bpf_map_get_next_key(fd, have ? k : NULL, nk) == 0) {
-            if (bpf_map_lookup_elem(fd, nk, v) == 0) cb(nk, v, arg);
-            memcpy(k, nk, ksz);
-            have = 1;
-        }
-    }
-    free(keys);
-    free(vals);
-}
-
-struct fault_dump { FILE *jf; int any; };
-static void dump_fault_row(const void *key, const void *val, void *arg)
-{
-    const struct file_key *nk = key;
-    const struct file_stats *v = val;
-    struct fault_dump *d = arg;
-    char di[40];
-    snprintf(di, sizeof(di), "%u:%llu", nk->dev, nk->ino);
-    printf("%-8u %-22s %12llu %12llu %12llu %12.2f %12.2f %9llu\n",
-           nk->tgid, di, v->completed_faults, v->minor_faults, v->major_faults,
-           v->fault_bytes / 1e6, v->major_bytes / 1e6, v->retries);
-    if (d->jf)
-        fprintf(d->jf, "{\"table\":\"faults\",\"tgid\":%u,\"dev\":\"%u:%u\",\"ino\":%llu,"
-                       "\"faults\":%llu,\"minor\":%llu,\"major\":%llu,\"fault_bytes\":%llu,"
-                       "\"major_bytes\":%llu,\"retries\":%llu}\n",
-                nk->tgid, nk->dev >> 20, nk->dev & 0xfffff, nk->ino, v->completed_faults,
-                v->minor_faults, v->major_faults, v->fault_bytes, v->major_bytes, v->retries);
-    d->any = 1;
-}
-
-enum { PAGE_TALLY = 1 << 18 };
-struct page_tally { unsigned int dev; unsigned long long ino, pages; };
-struct page_dump { struct page_tally *tal; unsigned long long npg; };
-static void tally_page(const void *key, const void *val, void *arg)
-{
-    const struct page_key *gnk = key;
-    struct page_dump *d = arg;
-    (void)val;
-    d->npg++;
-    unsigned long long h = (gnk->ino * 1099511628211ULL) ^ gnk->dev;
-    for (int probe = 0; probe < PAGE_TALLY; probe++) {
-        unsigned int b = (h + probe) & (PAGE_TALLY - 1);
-        if (d->tal[b].pages == 0) { d->tal[b].dev = gnk->dev; d->tal[b].ino = gnk->ino; d->tal[b].pages = 1; break; }
-        if (d->tal[b].dev == gnk->dev && d->tal[b].ino == gnk->ino) { d->tal[b].pages++; break; }
-    }
-}
 
 static unsigned int read_u32_file(const char *path)
 {
@@ -201,22 +125,9 @@ int main(int argc, char **argv)
 {
     int dur = 0;
     unsigned int pid = 0;
-    const char *jsonl = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--pid") && i + 1 < argc) pid = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dur") && i + 1 < argc) dur = atoi(argv[++i]);
-        else if (!strcmp(argv[i], "--jsonl") && i + 1 < argc) jsonl = argv[++i];
-        else {
-            fprintf(stderr, "usage: %s [--pid TGID] [--dur SECONDS] [--jsonl PATH]\n", argv[0]);
-            return 2;
-        }
-    }
-    // Machine-readable copy of every table below, one object per row, keyed by
-    // "table"; dev is major:minor so a reader can join it with stat(2).
-    FILE *jf = NULL;
-    if (jsonl) {
-        jf = fopen(jsonl, "w");
-        if (!jf) { perror(jsonl); return 1; }
     }
 
     struct mmap_readamp_bpf *skel = mmap_readamp_bpf__open();
@@ -229,14 +140,6 @@ int main(int argc, char **argv)
     signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGALRM, on_sig);
     fprintf(stderr, "tracing filemap_fault demand faults%s%u ... Ctrl-C to stop\n",
             pid ? " for pid " : " (all pids)", pid);
-    if (jf) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        fprintf(jf, "{\"type\":\"meta\",\"tool\":\"mmap_readamp\",\"clock\":\"CLOCK_MONOTONIC\","
-                    "\"start_ns\":%llu,\"target_tgid\":%u,\"page_bytes\":4096}\n",
-                (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec, pid);
-        fflush(jf);
-    }
     if (dur) alarm(dur);
     while (!stop) pause();
 
@@ -251,11 +154,24 @@ int main(int argc, char **argv)
     }
 
     int fd = bpf_map__fd(skel->maps.file_stats);
+    struct file_key k, nk;
+    struct file_stats v;
+    int first = 1, any = 0;
     printf("\n%-8s %-22s %12s %12s %12s %12s %12s %9s\n",
            "tgid", "dev:inode", "faults", "minor", "major", "fault_MB", "major_MB", "retries");
-    struct fault_dump fdmp = { jf, 0 };
-    map_for_each(fd, sizeof(struct file_key), sizeof(struct file_stats), dump_fault_row, &fdmp);
-    int any = fdmp.any;
+    memset(&k, 0xff, sizeof(k));
+    while (bpf_map_get_next_key(fd, first ? NULL : &k, &nk) == 0) {
+        first = 0;
+        if (bpf_map_lookup_elem(fd, &nk, &v) == 0) {
+            char di[40];
+            snprintf(di, sizeof(di), "%u:%llu", nk.dev, nk.ino);
+            printf("%-8u %-22s %12llu %12llu %12llu %12.2f %12.2f %9llu\n",
+                   nk.tgid, di, v.completed_faults, v.minor_faults, v.major_faults,
+                   v.fault_bytes / 1e6, v.major_bytes / 1e6, v.retries);
+            any = 1;
+        }
+        k = nk;
+    }
     if (!any) printf("(no file-backed demand faults captured)\n");
 
     // ACTUAL storage reads per file (demand + readahead) from mm_filemap_add_to_page_cache.
@@ -275,10 +191,6 @@ int main(int argc, char **argv)
             char di[40];
             snprintf(di, sizeof(di), "%u:%llu", pnk.dev, pnk.ino);
             printf("%-16s %14llu %14.2f\n", di, pv.fill_pages, pv.fill_bytes / 1e6);
-            if (jf)
-                fprintf(jf, "{\"table\":\"pgcache_fill\",\"dev\":\"%u:%u\",\"ino\":%llu,"
-                            "\"fill_pages\":%llu,\"fill_bytes\":%llu}\n",
-                        pnk.dev >> 20, pnk.dev & 0xfffff, pnk.ino, pv.fill_pages, pv.fill_bytes);
             pany = 1;
         }
         pk = pnk;
@@ -303,11 +215,6 @@ int main(int argc, char **argv)
             printf("%-16s %3s %12llu %12s %9s %9s %9s\n", di, snk.is_write ? "W" : "R", sv.read_calls,
                    hsize(sv.read_bytes, bb, sizeof(bb)), hsize(sv.min_bytes, bmn, sizeof(bmn)),
                    hsize(avg, bav, sizeof(bav)), hsize(sv.max_bytes, bmx, sizeof(bmx)));
-            if (jf)
-                fprintf(jf, "{\"table\":\"syscall_io\",\"dev\":\"%u:%u\",\"ino\":%llu,\"rw\":\"%s\","
-                            "\"calls\":%llu,\"bytes\":%llu,\"min\":%llu,\"max\":%llu}\n",
-                        snk.dev >> 20, snk.dev & 0xfffff, snk.ino, snk.is_write ? "W" : "R",
-                        sv.read_calls, sv.read_bytes, sv.min_bytes, sv.max_bytes);
             sany = 1;
         }
         sk = snk;
@@ -328,10 +235,6 @@ int main(int argc, char **argv)
             snprintf(di, sizeof(di), "%u:%llu", onk.dev, onk.ino);
             printf("%-16s %14llu %16.2f %12.0f\n", di, ov.dio_calls, ov.dio_bytes / 1e6,
                    ov.dio_calls ? (double)ov.dio_bytes / ov.dio_calls : 0.0);
-            if (jf)
-                fprintf(jf, "{\"table\":\"odirect\",\"dev\":\"%u:%u\",\"ino\":%llu,"
-                            "\"dio_calls\":%llu,\"dio_bytes\":%llu}\n",
-                        onk.dev >> 20, onk.dev & 0xfffff, onk.ino, ov.dio_calls, ov.dio_bytes);
             oany = 1;
         }
         ok = onk;
@@ -383,17 +286,6 @@ int main(int argc, char **argv)
                 printf("%s%c=%llu ", hl[i], m, bv.hist[i]);
             }
             printf("  [I=IU O=opt_io M=MDTS]\n");
-            if (jf) {
-                fprintf(jf, "{\"table\":\"block\",\"dev\":\"%u:%u\",\"rw\":\"%s\",\"ios\":%llu,"
-                            "\"bytes\":%llu,\"min\":%llu,\"max\":%llu,\"iu\":%u,\"iu_floored\":%u,"
-                            "\"opt_io\":%u,\"mdts\":%u,\"iu_bytes\":%llu,\"sub_iu_ios\":%llu,\"hist\":[",
-                        bnk.dev >> 20, bnk.dev & 0xfffff, bnk.is_write ? "W" : "R", bv.read_ios,
-                        bv.read_bytes, bv.min_io, bv.max_io, g.iu, g.floored, g.nows, g.mdts,
-                        bv.iu_bytes, bv.sub_iu_ios);
-                for (int i = 0; i < 12; i++)
-                    fprintf(jf, "%s%llu", i ? "," : "", bv.hist[i]);
-                fprintf(jf, "]}\n");
-            }
             bany = 1;
         }
         bk = bnk;
@@ -420,10 +312,6 @@ int main(int argc, char **argv)
             char di[40];
             snprintf(di, sizeof(di), "%u:%llu", ink.dev, ink.ino);
             printf("%-16s %16.2f %12llu\n", di, iv.ra_prepared_pages * 4096.0 / 1e6, iv.ra_calls);
-            if (jf)
-                fprintf(jf, "{\"table\":\"readahead\",\"dev\":\"%u:%u\",\"ino\":%llu,"
-                            "\"ra_prepared_pages\":%llu,\"ra_calls\":%llu}\n",
-                        ink.dev >> 20, ink.dev & 0xfffff, ink.ino, iv.ra_prepared_pages, iv.ra_calls);
             iany = 1;
         }
         ik = ink;
@@ -436,11 +324,26 @@ int main(int argc, char **argv)
     // you) are smaller; the gap footprint/useful is the scatter tax that a row REPACK removes, and
     // actual/footprint is the cache thrash that more cache removes. Tally per (dev,ino) open-addressed.
     int gfd = bpf_map__fd(skel->maps.pages_seen);
-    static struct page_tally tal[PAGE_TALLY];
-    struct page_dump pdmp = { tal, 0 };
-    map_for_each(gfd, sizeof(struct page_key), sizeof(unsigned char), tally_page, &pdmp);
-    unsigned long long npg = pdmp.npg;
-    enum { NT = PAGE_TALLY };
+    struct page_key gk, gnk;
+    unsigned char gv;
+    enum { NT = 1 << 18 };
+    static struct { unsigned int dev; unsigned long long ino, pages; } tal[NT];
+    int gfirst = 1;
+    unsigned long long npg = 0;
+    memset(&gk, 0xff, sizeof(gk));
+    while (bpf_map_get_next_key(gfd, gfirst ? NULL : &gk, &gnk) == 0) {
+        gfirst = 0;
+        if (bpf_map_lookup_elem(gfd, &gnk, &gv) == 0) {
+            npg++;
+            unsigned long long h = (gnk.ino * 1099511628211ULL) ^ gnk.dev;
+            for (int probe = 0; probe < NT; probe++) {
+                unsigned int b = (h + probe) & (NT - 1);
+                if (tal[b].pages == 0) { tal[b].dev = gnk.dev; tal[b].ino = gnk.ino; tal[b].pages = 1; break; }
+                if (tal[b].dev == gnk.dev && tal[b].ino == gnk.ino) { tal[b].pages++; break; }
+            }
+        }
+        gk = gnk;
+    }
     printf("\n%-16s %14s %16s   (distinct pages x 4KiB = floor AT THE CURRENT LAYOUT,"
            " not the app's useful bytes; a repack shrinks it toward useful)\n",
            "dev:inode", "unique_pages", "footprint_MB");
@@ -450,17 +353,7 @@ int main(int argc, char **argv)
             char di[40];
             snprintf(di, sizeof(di), "%u:%llu", tal[b].dev, tal[b].ino);
             printf("%-16s %14llu %14.2f\n", di, tal[b].pages, tal[b].pages * 4096.0 / 1e6);
-            if (jf)
-                fprintf(jf, "{\"table\":\"pages\",\"dev\":\"%u:%u\",\"ino\":%llu,\"unique_pages\":%llu}\n",
-                        tal[b].dev >> 20, tal[b].dev & 0xfffff, tal[b].ino, tal[b].pages);
         }
-    if (jf) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        fprintf(jf, "{\"type\":\"end\",\"end_ns\":%llu}\n",
-                (unsigned long long)ts.tv_sec * 1000000000ULL + (unsigned long long)ts.tv_nsec);
-        fclose(jf);
-    }
 
     mmap_readamp_bpf__destroy(skel);
     return 0;

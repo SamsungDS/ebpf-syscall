@@ -206,32 +206,20 @@ drwxrwxr-x 11 ssgroot ssgroot    4096 Oct  2 04:27 libbpf
 -rw-rw-r--  1 ssgroot ssgroot 3143612 Oct  2 04:28 vmlinux.h
 
 ```
-## 4. Capture a workload
-
-`syscall_monitor` records the file-related system calls of a process tree
-as one JSON object per call, with the arguments read at entry, the file
-behind the descriptor (device, inode, type, position, flags), any path
-argument and the result read at exit.  Start the workload from the
-tracer so the probes are attached before its first call:
-
+## 4. Test Run with a simple workload
 ```
-sudo ./syscall_monitor --jsonl-out capture.jsonl --exec -- python3 load.py
+cd ebpf-syscall
+sudo ./syscall_monitor
 ```
-
-A running process is captured with `--pid TGID` (forked children follow,
-descriptors it already holds are listed first), and the whole system
-with neither option.  The capture is schema `syscall-capture-v2`; its
-first line is the header, its last line the loss trailer:
-
+In second terminal run a simple workload to verify:
 ```
-{"type":"meta","schema":"syscall-capture-v2","tool":"syscall_monitor","tool_commit":"...","arch":"x86_64","kernel":"6.19.14","clock":"CLOCK_MONOTONIC","start_ns":927658153913366,"target_tgid":592928,...}
-{"type":"call","seq":38,"ts_enter_ns":927658154311023,"ts_exit_ns":927658154311546,"tgid":592928,"tid":592928,"comm":"python3","nr":17,"name":"pread64","kind":"rw","fd":3,"ftype":"reg","dev":"259:3","ino":3438675,"fpos":832,"isize":2014248,"fflags":32768,"count":840,"offset":64,"offset_known":true,"ret":840,"errno":0}
-{"type":"loss","end_ns":927658769854360,"records":377,"ringbuf_drops":0,"join_miss":1,"stash_fail":0,"iov_truncated":0,"filtered_calls":1635,"command_exit":0}
+# Simple file operations
+cat /etc/hostname
+ls -la /tmp
+echo "test data" > /tmp/test.txt
+cat /tmp/test.txt
+rm /tmp/test.txt
 ```
-
-The record fields, the supported-syscall matrix and the meaning of each
-loss counter are in `man/syscall_monitor.1`.  `--json-out` additionally
-writes the legacy summary document that `syscall_visualizer.py` reads.
 
 ### Do not treat syscall counts as NVMe command counts
 
@@ -275,32 +263,245 @@ metadata rather than I/O payloads. Every io_uring SQE has `user_data`, but that
 cookie is returned to the application in the CQE and is never sent to the
 device.
 
-## Sample output from a capture
-
-The per-capture summary on standard error lists the calls recorded and
-the loss counters; the capture itself goes to the JSON-lines file.
-
+## Sample Output from monitoring
 ```
-$ sudo ./syscall_monitor --jsonl-out cap.jsonl --exec -- python3 work.py
-attached to tgid 592928; recording to JSON lines
-records 377, requested 2187261 B, returned 1258689 B, 0.616 s
-loss: ringbuf_drops 0, join_miss 1, stash_fail 0, iov_truncated 0
-  read                     43 calls         204037 B
-  write                     1 calls        1048576 B
-  close                    40 calls              0 B
-  fstat                    42 calls              0 B
-  lseek                    39 calls              0 B
-  mmap                     36 calls              0 B
-  pread64                   3 calls           5776 B
-  readv                     1 calls            300 B
-  clone                     1 calls              0 B
-  openat                   44 calls              0 B
-  newfstatat               87 calls              0 B
+ssgroot@test82:~/ProfilingTools/syscall_tool$ sudo ./syscall_monitor
+Enable detailed event logging? (y/N): y
+Enter monitoring duration in seconds (default 10): 60
+BPF program loaded successfully
+Detailed event logging enabled
+Monitoring syscalls for 60 seconds...
+Press Ctrl+C to stop early
+
+Monitoring... 59s elapsed, 1s remaining [93868 events captured]
+Collecting results... Captured 93868 individual events
+
+=====================================================================================
+TOP 10 SYSCALLS BY TOTAL I/O SIZE
+=====================================================================================
+Rank Syscall         Total Size (KB) Count      Avg Size (B)
+-------------------------------------------------------------------------------------
+1    lseek           3.69            472        8.00
+2    write           0.00            23150      0.00
+
+=====================================================================================
+ALL SYSCALLS CAPTURED (2 unique syscalls)
+=====================================================================================
+Rank Syscall         Total Size (KB) Count      Avg Size (B)
+-------------------------------------------------------------------------------------
+1    lseek           3.69            472        8.00
+2    write           0.00            23150      0.00
+
+========================================================================================================================
+DETAILED SYSCALL EVENTS (showing first 20 of 93868)
+========================================================================================================================
+Timestamp       PID      Process         Syscall    FD    Size       Offset
+------------------------------------------------------------------------------------------------------------------------
+1788888331.140  2900312  syscall_monitor read       1084455 0          N/A
+1788888331.147  2900312  syscall_monitor read       1084455 0          N/A
+1788888331.157  2900312  syscall_monitor read       1084455 0          N/A
+1788888331.160  2900312  syscall_monitor read       1084455 0          N/A
+1788888336.904  2900312  syscall_monitor read       1084455 0          N/A
+1788888336.909  2900312  syscall_monitor read       1084455 0          N/A
+1788888336.918  2900312  syscall_monitor read       1084455 0          N/A
+1788888336.920  2900312  syscall_monitor read       1084455 0          N/A
+1788888342.365  2900312  syscall_monitor read       1084455 0          N/A
+1788888342.369  2900312  syscall_monitor read       1084455 0          N/A
+1788888342.377  2900312  syscall_monitor read       1084455 0          N/A
+1788888342.379  2900312  syscall_monitor read       1084455 0          N/A
+1788888347.205  2900312  syscall_monitor openat     1084455 1          N/A
+1788888347.216  2900312  syscall_monitor read       1084455 0          N/A
+1788888347.220  2900312  syscall_monitor read       1084455 0          N/A
+1788888347.223  2900312  syscall_monitor openat     1084455 1          N/A
+1788888347.228  2900312  syscall_monitor read       1084455 0          N/A
+1788888347.229  2900312  syscall_monitor read       1084455 0          N/A
+1788888349.332  19113    milvus          write      4291510 0          N/A
+1788888349.367  19113    milvus          read       1612020 0          N/A
+
+========================================================================================================================
+SYSCALL ANALYSIS BY PROCESS
+========================================================================================================================
+
+Process: milvus (PID: 19113)
+Total Events: 49894, Total Size: 7664 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+write           16523    0            0.00         33.1        %
+read            25707    0            0.00         51.5        %
+openat          3831     3831         1.00         7.7         %
+close           3833     3833         1.00         7.7         %
+
+Process: node_exporter (PID: 2123)
+Total Events: 19335, Total Size: 11817 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+read            7500     0            0.00         38.8        %
+openat          6003     6003         1.00         31.0        %
+close           5814     5814         1.00         30.1        %
+write           18       0            0.00         0.1         %
+
+Process: irqbalance (PID: 1786)
+Total Events: 4764, Total Size: 192 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+openat          96       96           1.00         2.0         %
+read            4569     0            0.00         95.9        %
+close           96       96           1.00         2.0         %
+write           3        0            0.00         0.1         %
+
+Process: etcd (PID: 18192)
+Total Events: 2597, Total Size: 198 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+write           1164     0            0.00         44.8        %
+read            1310     0            0.00         50.4        %
+lseek           23       184          8.00         0.9         %
+pwrite64        86       0            0.00         3.3         %
+openat          6        6            1.00         0.2         %
+close           8        8            1.00         0.3         %
+
+Process: bash (PID: 2900331)
+Total Events: 2502, Total Size: 4222 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+close           292      292          1.00         11.7        %
+read            494      0            0.00         19.7        %
+openat          1338     1338         1.00         53.5        %
+pread64         4        0            0.00         0.2         %
+lseek           324      2592         8.00         12.9        %
+write           50       0            0.00         2.0         %
+
+Process: dockerd (PID: 2122)
+Total Events: 1860, Total Size: 68 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+write           605      0            0.00         32.5        %
+read            1187     0            0.00         63.8        %
+openat          34       34           1.00         1.8         %
+close           34       34           1.00         1.8         %
+
+Process: containerd-shim (PID: 18981)
+Total Events: 1416, Total Size: 56 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+read            873      0            0.00         61.7        %
+write           487      0            0.00         34.4        %
+openat          22       22           1.00         1.6         %
+close           34       34           1.00         2.4         %
+
+Process: runc:[1:CHILD] (PID: 2900391)
+Total Events: 1267, Total Size: 881 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+close           68       68           1.00         5.4         %
+read            68       0            0.00         5.4         %
+write           321      0            0.00         25.3        %
+openat          803      803          1.00         63.4        %
+pread64         4        0            0.00         0.3         %
+open            2        2            1.00         0.2         %
+lseek           1        8            8.00         0.1         %
+
+Process: runc:[1:CHILD] (PID: 2900463)
+Total Events: 1267, Total Size: 881 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+close           68       68           1.00         5.4         %
+read            68       0            0.00         5.4         %
+write           321      0            0.00         25.3        %
+openat          803      803          1.00         63.4        %
+pread64         4        0            0.00         0.3         %
+open            2        2            1.00         0.2         %
+lseek           1        8            8.00         0.1         %
+
+Process: sshd (PID: 2896466)
+Total Events: 1203, Total Size: 0 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+read            602      0            0.00         50.0        %
+write           601      0            0.00         50.0        %
+
+Process: sudo (PID: 2900310)
+Total Events: 1202, Total Size: 0 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+read            601      0            0.00         50.0        %
+write           601      0            0.00         50.0        %
+
+Process: containerd (PID: 1800)
+Total Events: 753, Total Size: 0 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+write           302      0            0.00         40.1        %
+read            451      0            0.00         59.9        %
+
+Process: syscall_monitor (PID: 2900312)
+Total Events: 646, Total Size: 14 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+read            28       0            0.00         4.3         %
+openat          8        8            1.00         1.2         %
+close           6        6            1.00         0.9         %
+write           604      0            0.00         93.5        %
+
+Process: runc:[1:CHILD] (PID: 2900371)
+Total Events: 615, Total Size: 505 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+close           68       68           1.00         11.1        %
+read            125      0            0.00         20.3        %
+write           321      0            0.00         52.2        %
+openat          53       53           1.00         8.6         %
+lseek           48       384          8.00         7.8         %
+
+Process: runc:[1:CHILD] (PID: 2900444)
+Total Events: 614, Total Size: 505 bytes
+--------------------------------------------------------------------------------
+Syscall         Count    Total Size   Avg Size     % of Process
+--------------------------------------------------------------------------------
+close           68       68           1.00         11.1        %
+read            124      0            0.00         20.2        %
+write           321      0            0.00         52.3        %
+openat          53       53           1.00         8.6         %
+lseek           48       384          8.00         7.8         %
+
+================================================================================
+SUMMARY STATISTICS
+================================================================================
+Total syscalls captured: 23622
+Total I/O bytes: 0 (0.00 MB)
+File operations (open/close): 0
+Unique syscalls observed: 2
+Unique processes: 53
+Events captured: 93868
+Actual monitoring duration: 59.983 seconds
+Average syscalls per second: 393.81
+Average I/O throughput: 0.00 KB/s
+
+Export data to JSON? (Y/n): y
+Enter filename (or press Enter for auto-generated): testsyscall.txt
+
+Data exported to testsyscall.txt
+  - Raw events: 93868
+  - Unique processes: 53
+  - Unique syscalls: 2
+  - File size: 23635.5 KB
+
+Monitoring complete!
 ```
-
-The one `join_miss` is the workload's `read` on the start gate, entered
-before the probes attached.
-
 ## Visualizing per process Syscall Stats
 
 ```
@@ -332,35 +533,56 @@ Generated files:
 Visualization complete!
 ```
 
-## 5. Replaying a capture with syscall_replayer
+## 5. Replaying Syscalls with syscall_replayer
 
-`syscall_replayer` reads the JSON-lines capture and issues the recorded
-calls again: one worker per captured thread group, descriptor numbers
-mapped per thread group (open, dup, fcntl, close, clone and execve
-lifetimes), mmap addresses mapped for munmap and madvise, inherited
-descriptors opened and positioned first.  No post-processing of the
-capture is needed.
+The `syscall_replayer` tool parses JSON log output from `syscall_monitor` and reconstructs syscall information for analysis and replay.
 
+### Build syscall_replayer
 ```
 make syscall_replayer
-./syscall_replayer capture.jsonl --dry-run                      # count what would run
-./syscall_replayer capture.jsonl --map /data/models=/mnt/copy   # replay reads against a copy
-./syscall_replayer capture.jsonl --paced --summary replay.json  # follow the captured timing
 ```
 
-Replay is read-only unless `--allow-writes` is given.  A read must return
-the captured byte count and an open, stat or lseek must succeed or fail
-as captured; mismatches and failures are printed and counted, and the
-summary JSON carries the counters:
+### Usage
+After capturing events with `syscall_monitor` and exporting to JSON:
+
+```bash
+# Run syscall_monitor and export data
+sudo ./syscall_monitor
+# Export to JSON when prompted
+
+# Format the JSON file with fix_json.py before feeding it to the parser
+# This will generate a file named syscall_event_fixed.json
+#process_name is optional, if not provided, all processes will be parsed, else
+#only syscalls from the specified process will be parsed.
+sudo python3 fix_json.py filename process_name
+
+# Run the syscall_events_fixed.json from the previous step through filter_syscall_log.py
+# for additional filtering. This will generate a file named final_replay.json used by
+# the replayer.
+python3 filter_syscall_log.py syscall_events_fixed.json final_replay.json
+
+#Replay the syscalls from final_replay.json , --serial option for single threaded replay,
+# --paced for replay with original timestamps.
+sudo ./syscall_replayer --paced
+```
+
+The replayer will:
+- Parse each JSON entry from the syscall log
+- Display parsed syscall information
+- Report any parsing errors with line numbers
+
+### Example Input Format
+The JSON input should follow this format:
+```json
+{"timestamp_ns": 1234567890, "timestamp_ms": 1234.567, "pid": 1234, "process_name": "test", "syscall_nr": 0, "syscall_name": "read", "fd": 3, "size": 4096, "offset": 0, "filename": "/tmp/test.txt", "io_direction": "read", "ret": 4096, "error_code": 0}
+```
+
+### Expected Output for replayer
+```
+replayer] openat ts=354657598244078: absolute path, dirfd is ignored
+[replayer] openat '/mnt/nvme2n1/bm_offload_data/QuantTrio-Qwen3-Coder-480B-A35B-Instruct-AWQ@8@3@1737aa809f0562c1@half.pt' cap_fd=266 → replay_fd=5
+[replayer] OK   ts=354657598244078  pid=705300 openat       fd=-100 size=1        off=0        got ret=5
+[replayer] OK   ts=354657598247297  pid=705300 read         fd=266  size=8126464  off=0        got ret=8126464
+[replayer] dispatcher finished — total=96411  ok=92446  failed=0      skipped=3965   mismatch=0
 
 ```
-[replayer] 377 records, 2 thread groups: ok 326, mismatch 0, failed 7, skipped (no fd) 43, skipped (writes) 1, unsupported 0, parse errors 0; read 203817 of 203817 expected bytes in 0.003 s
-```
-
-The failures above are opens of `/proc/self/...` paths that name another
-process; the skipped records are the reads and closes on those
-descriptors.  Page faults of memory mappings are not in the capture and
-are not reproduced; `mmap_readamp` records them.  Device fidelity is
-checked by tracing the replay with `nvme_tp_monitor` and comparing the
-command streams.  `make syscall-test` captures and replays a small file
-workload end to end (it needs root).
