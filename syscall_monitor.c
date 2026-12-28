@@ -672,6 +672,7 @@ static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va
 int main(int argc, char **argv) {
     struct syscall_monitor_bpf *skel = NULL;
     struct ring_buffer *rb = NULL;
+    struct process_stat *processes = NULL;
     int err;
     int duration = 10;
     char input[256];
@@ -897,7 +898,6 @@ int main(int argc, char **argv) {
     display_all_syscalls(stats, stat_count);
     
     // Analyze and display process data
-    struct process_stat *processes = NULL;
     int process_count = 0;
     
     if (detailed_logging && event_count > 0) {
