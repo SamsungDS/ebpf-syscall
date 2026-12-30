@@ -34,6 +34,22 @@ not cover
 Use
 .BR nvme_tp_monitor (1)
 to observe requests built and completed by the Linux NVMe driver.
+.SH PAGE FAULT EVENTS
+The monitor can also record these kernel events for file-backed page faults.
+The numbers are event IDs, not system call numbers.
+.TP
+.BR EVENT_NR_PAGE_FAULT_MAJOR " (1025)"
+A major file-backed page fault.
+.TP
+.BR EVENT_NR_FAULT_READAHEAD " (1026)"
+A file byte range fetched through readahead or a single-folio read during a
+page fault.
+.TP
+.BR EVENT_NR_FAULT_BIO " (1027)"
+A block I/O (bio) submission from the faulting task while the fault is active.
+.TP
+.BR EVENT_NR_FAULT_RQ_COMPLETE " (1028)"
+Completion of a block request attributed to a file-backed page fault.
 .SH OPTIONS
 .TP
 .BI \-\-max-events " number"

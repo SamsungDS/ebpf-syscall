@@ -23,8 +23,8 @@ else
   LIBBPF_DIR     = ./libbpf
   LIBBPF_HDR_DIR = $(LIBBPF_DIR)/install_headers/usr/include
   INCLUDES       = -I$(LIBBPF_HDR_DIR) -I$(LIBBPF_DIR)/src -I.
-  LIBS_DIR       = -L$(LIBBPF_DIR)/src
-  LIBS           = -lbpf -lelf -lz
+  LIBS_DIR       =
+  LIBS           = $(LIBBPF_DIR)/src/libbpf.a -lelf -lz
   BPFTOOL        = $(shell command -v bpftool || command -v /usr/sbin/bpftool)
 endif
 
@@ -58,6 +58,8 @@ NVME_SKEL    = nvme_uring_cmd_monitor.skel.h
 
 all: setup $(TARGET) $(MMAP_TARGET) $(IOU_TARGET) $(NVME_TARGET) $(NVMETP_TARGET) $(REPLAYER_TARGET)
 
+$(TARGET) $(MMAP_TARGET) $(IOU_TARGET) $(NVME_TARGET) $(NVMETP_TARGET): Makefile
+
 setup:
 ifeq ($(LIBBPF_SYSTEM),yes)
 	@echo "Using system libbpf ($(shell pkg-config --modversion libbpf))"
@@ -73,7 +75,7 @@ else
 	fi
 endif
 
-$(BPF_OBJ): syscall_monitor.bpf.c vmlinux.h
+$(BPF_OBJ): syscall_monitor.bpf.c page_fault.h vmlinux.h
 	$(CLANG) $(BPF_CFLAGS) $(INCLUDES) -c syscall_monitor.bpf.c -o $@
 
 $(SKEL): $(BPF_OBJ)
