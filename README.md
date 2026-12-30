@@ -566,6 +566,11 @@ python3 filter_syscall_log.py syscall_events_fixed.json final_replay.json
 sudo ./syscall_replayer --paced
 ```
 
+Capture, filtering, and replay are expected to run on the same host. The
+filter checks paths against the local filesystem (symlinks, files vs.
+directories), and the replayer re-reads the same files, so both need the
+traced files at their original paths.
+
 #### Cold page cache for readahead replay
 
 A replayed readahead record (`EVENT_NR_FAULT_READAHEAD`) calls
@@ -576,11 +581,19 @@ the device IO the capture saw instead of hitting a warm cache. For each
 file it runs `fsync()` then `posix_fadvise(POSIX_FADV_DONTNEED)`, then
 verifies with `mincore()` and retries if pages raced back.
 
+Fault-driven readahead capture supports only ext4 with 4 KiB base pages,
+and replay does not reproduce the blocking behavior of a page fault.
+
+Run the replayer as root (for example, `sudo ./syscall_replayer --cold-cache`)
+so the `mincore()` check is meaningful across the traced files. Without
+sufficient permissions, Linux can report pages as resident even when they
+are not cached.
+
 Pages mapped or `mlock()`ed by another live process cannot be evicted;
 they are reported as `[cold-cache] WARM ...` and the replay proceeds.
 Stop the process that maps the file and rerun for an accurate replay.
 
-- `--cold-cache` eviction targets the cached file-data pages of the fd.
+- `--cold-cache` evicts cached pages only for files the trace reads ahead from.
 - `--cold-cache=all` also evicts every regular file the trace opens.
 - `--no-cold-cache` keeps the page cache as-is.
 

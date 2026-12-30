@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <bpf/libbpf.h>
 #include <bpf/bpf.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include "syscall_monitor.skel.h"
 
@@ -19,7 +20,8 @@ enum io_direction {
     READ,
     WRITE,
     VREAD,
-    VWRITE
+    VWRITE,
+    NO_DIR
 };
 
 /* Must match syscall_monitor.bpf.c's struct syscall_event byte-for-byte;
@@ -634,7 +636,8 @@ static void export_to_json(struct syscall_stat *stats, int stat_count,
             fprintf(fp, "      \"open_flags_hex\": %u,\n", e->open_flags_hex);
             fprintf(fp, "      \"open_flags_str\": \"%s\",\n", esc_flags);
             fprintf(fp, "      \"io_direction\": \"%s\",\n",
-                    e->ddir == 0 ? "READ" : e->ddir == 1 ? "WRITE" : e->ddir == 2 ? "VREAD" : "VWRITE");
+                    e->ddir == READ ? "READ" : e->ddir == WRITE ? "WRITE" :
+                    e->ddir == VREAD ? "VREAD" : e->ddir == VWRITE ? "VWRITE" : "NONE");
             fprintf(fp, "      \"ret\": %ld,\n", e->ret);
             fprintf(fp, "      \"error_code\": %ld\n", e->error_code);
             fprintf(fp, "    }%s\n", (i < event_count - 1) ? "," : "");
@@ -655,6 +658,23 @@ static void export_to_json(struct syscall_stat *stats, int stat_count,
         printf("  - Unique syscalls: %d\n", stat_count);
         printf("  - File size: %.1f KB\n", st.st_size / 1024.0);
     }
+}
+
+/* True if the running kernel lists this function, even with addresses hidden. */
+static bool kernel_has_symbol(const char *name)
+{
+    FILE *symbols = fopen("/proc/kallsyms", "r");
+    char line[256], symbol[128];
+    bool found = false;
+
+    if (!symbols)
+        return false;
+    while (!found && fgets(line, sizeof(line), symbols)) {
+        if (sscanf(line, "%*s %*s %127s", symbol) == 1 && !strcmp(symbol, name))
+            found = true;
+    }
+    fclose(symbols);
+    return found;
 }
 
 static int check_requirements() {
@@ -768,6 +788,15 @@ int main(int argc, char **argv) {
     
     // Set detailed logging flag
     skel->rodata->detailed_logging = detailed_logging;
+
+    // An fentry hook on a missing ext4 function would fail the whole load.
+    bool has_ext4 = kernel_has_symbol("ext4_readahead") &&
+                    kernel_has_symbol("ext4_read_folio");
+    bpf_program__set_autoload(skel->progs.trace_ext4_readahead, has_ext4);
+    bpf_program__set_autoload(skel->progs.trace_ext4_read_folio, has_ext4);
+    if (!has_ext4)
+        fprintf(stderr, "Warning: ext4 hook symbols unavailable; page-fault "
+                "readahead (1026) records will not be captured\n");
 
     // xfs_vm_readahead only exists on kernels where XFS is built in/loaded;
     // disabled by default since the target workloads here run on ext4.

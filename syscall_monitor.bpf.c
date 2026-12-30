@@ -62,7 +62,6 @@
 
 #define MAX_COMM_LEN 16
 #define MAX_ENTRIES 8192
-#define MAX_MMAP_REGIONS 1024
 #define PAGE_SIZE  4096 /* supports kernel with 4KB base pages , see page_fault.h */
 
 /* file access modes */
@@ -92,7 +91,8 @@ enum io_direction {
 	READ,
 	WRITE,
 	VREAD,
-	VWRITE
+    VWRITE,
+    NO_DIR
 };
 
 // Syscall event structure
@@ -145,14 +145,6 @@ struct {
 // Global flag to control detailed logging
 volatile const bool detailed_logging = true;
 volatile const unsigned int sampling_rate = 1;  // Sample 1 out of every N events (1 = capture all)
-/* __u32 (not u32): u32 is a vmlinux.h-only typedef, so bpftool would emit an
- * undeclared "u32" field in the userspace skeleton struct otherwise. */
-volatile const __u32 target_tgid = 0;  // 0 = trace every process, otherwise only this tgid
-
-static __always_inline bool is_target_pid(u32 tgid)
-{
-    return target_tgid == 0 || tgid == target_tgid;
-}
 
 // enter/exit join: stash read/write-family enter args by TID so sys_exit can attach the bytes the
 // syscall RETURNED. Without this, enter events carry (fd,count,offset) but ret=-1, and the generic
@@ -260,16 +252,22 @@ static __always_inline void log_event_with_owner(u32 syscall_nr, u32 fd, u64 siz
     __builtin_memcpy(event->filename, filename , sizeof(event->filename));
     event->open_flags_hex = open_flags_hex;
     __builtin_memcpy(event->open_flags_str, open_flags_str, sizeof(event->open_flags_str));
-    if (syscall_nr == 0 || syscall_nr == 17)
-        event->ddir = READ;
-    else if (syscall_nr == 1 || syscall_nr == 18)
-        event->ddir = WRITE;
-    else if (syscall_nr == 19)
-        event->ddir = VREAD;
-    else if (syscall_nr == 20)
-        event->ddir = VWRITE;
-    else if (syscall_nr == EVENT_NR_FAULT_BIO || syscall_nr == EVENT_NR_FAULT_RQ_COMPLETE)
+    event->ddir = NO_DIR;
+    if (syscall_nr == EVENT_NR_FAULT_BIO || syscall_nr == EVENT_NR_FAULT_RQ_COMPLETE)
         event->ddir = (open_flags_hex & 0xff) == 1 ? WRITE : READ;
+    else if (syscall_nr == EVENT_NR_PAGE_FAULT_MAJOR ||
+             syscall_nr == EVENT_NR_FAULT_READAHEAD)
+        event->ddir = READ;
+    else if (fd != (u32)-1) {
+        if (syscall_nr == 0 || syscall_nr == 17)
+            event->ddir = READ;
+        else if (syscall_nr == 1 || syscall_nr == 18)
+            event->ddir = WRITE;
+        else if (syscall_nr == 19)
+            event->ddir = VREAD;
+        else if (syscall_nr == 20)
+            event->ddir = VWRITE;
+    }
     event->ret = ret;
     event->error_code = error_code;
 
@@ -750,7 +748,10 @@ static __always_inline __u32 folio_large_nr_pages_safe(struct folio *folio)
             return n;
     }
 
-    /* field removed: derive from order */
+    if (!bpf_core_field_exists(folio->_flags_1))
+        return 1;
+
+    /* derive from order when available */
     __u32 order = (__u32)(BPF_CORE_READ(folio, _flags_1) & 0xff);
     if (order > 9)                      /* cap at 2 MB */
         order = 9;
@@ -789,8 +790,6 @@ int BPF_PROG(trace_handle_mm_fault_enter,
 
     u64 pid_tgid = bpf_get_current_pid_tgid();
     u32 tgid     = (u32)(pid_tgid >> 32);
-    if (!is_target_pid(tgid))
-        return 0;
 
 
     u64 vm_start = BPF_CORE_READ(vma, vm_start); /* used to de-reference kernel data structure. */
@@ -802,24 +801,15 @@ int BPF_PROG(trace_handle_mm_fault_enter,
     /* file offset, straight from the kernel's VMA */
     u64 file_offset = (vm_pgoff << PAGE_SHIFT) + (address - vm_start);
 
-    struct inode *inode = BPF_CORE_READ(vm_file, f_inode);
-    u64 ino = inode ? BPF_CORE_READ(inode, i_ino) : 0;
-    u32 dev = inode ? BPF_CORE_READ(inode, i_sb, s_dev) : 0;
-
     struct fault_ctx fc = {};
     fc.address     = address;
     fc.file_offset = file_offset;
-    fc.ino         = ino;
-    fc.dev         = dev;
     fc.fault_flags = flags;
     fc.start_ns    = bpf_ktime_get_ns();
     fc.vm_start    = vm_start;
     fc.vm_pgoff    = vm_pgoff;
     fc.ra_pages    = 0;
-    fc.folios_added = 0;
     fc.l2_logged   = 0;
-    fc.bio_count   = 0;
-    fc.bio_bytes   = 0;
     fc.in_fault    = 1;
 
     bpf_map_update_elem(&fault_ctx_map, &pid_tgid, &fc, BPF_ANY);
@@ -935,14 +925,14 @@ static __always_inline void fault_log_readahead(struct fault_ctx *fc,
               (long)(nr_pages * PAGE_SIZE),
               index << PAGE_SHIFT,
               fname ? fname : "",
-              (int)nr_pages,
+              (int)nr_pages,             /* number of pages read*/
               "",
-              (long)fc->file_offset,     /* join key back to L1 */
+              (long)fc->file_offset,     /* faulting file offset , join key back to L1 */
               0);
 }
 
 /* ── ext4 ─────────────────────────────────────────────────────────── */
-/* assumes ext4 is built into the kernel or its module is loaded */
+/* loaded only when ext4 is in the running kernel; see syscall_monitor.c */
 SEC("fentry/ext4_readahead")
 int BPF_PROG(trace_ext4_readahead, struct readahead_control *rac)
 {
@@ -985,9 +975,9 @@ int BPF_PROG(trace_ext4_read_folio, struct file *file, struct folio *folio)
               (long)bytes,              /* bytes this fault fetched  */
               index << PAGE_SHIFT,      /* file byte offset of folio */
               fname ? fname : "",       /* file being read           */
-              (int)nr_pages,            /* pages, for symmetry       */
+              (int)nr_pages,            /* number of pages, for symmetry       */
               "",
-              (long)fc->file_offset,    /* join key back to L1       */
+              (long)fc->file_offset,    /* faulting file offset,join key back to L1       */
               0);
     return 0;
 }
@@ -1009,34 +999,6 @@ int BPF_PROG(trace_xfs_readahead, struct readahead_control *rac)
     return 0;
 }
 
-/* ── filesystem-agnostic fallback ─────────────────────────────────── *
- *
- * mm/filemap.c: filemap_add_folio() is called once per folio actually
- * inserted into the page cache, regardless of filesystem. This is the
- * single best "real pages fetched" signal if per-fs instrumentation is
- * not practical.
- */
-SEC("fentry/filemap_add_folio")
-int BPF_PROG(trace_filemap_add_folio,
-             struct address_space *mapping, struct folio *folio,
-             unsigned long index, unsigned int gfp)
-{
-    u64 pid_tgid = bpf_get_current_pid_tgid();
-    struct fault_ctx *fc = bpf_map_lookup_elem(&fault_ctx_map, &pid_tgid);
-    if (!fc || !fc->in_fault)
-        return 0;
-
-    /* confirm this folio belongs to the faulting file */
-    struct inode *host = BPF_CORE_READ(mapping, host);
-    if (!host)
-        return 0;
-    u64 ino = BPF_CORE_READ(host, i_ino);
-    if (ino != fc->ino)
-        return 0;                 /* different file - not our fault's IO */
-
-    fc->folios_added += 1;
-    return 0;
-}
 
 /* ====================================================================
  * LAYER 3 — fault BIO submission and request completion
@@ -1073,8 +1035,6 @@ int BPF_PROG(trace_submit_bio, struct bio *bio)
         return 0;
 
     __u64 fault_off = fc->file_offset;
-    fc->bio_count += 1;
-    fc->bio_bytes += bytes;
 
     update_stats(EVENT_NR_FAULT_BIO, bytes);
 
@@ -1086,7 +1046,7 @@ int BPF_PROG(trace_submit_bio, struct bio *bio)
               (int)opf,
               "",
               (long)fault_off,
-              1);
+              0);
     return 0;
 }
 

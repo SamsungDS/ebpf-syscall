@@ -25,12 +25,19 @@ Page-fault readahead:
     replayer could otherwise open the wrong file. The fault, bio, and request
     completion records (1025/1027/1028) have nothing to replay and are
     dropped from the replay stream.
+
+Scope: capture, filter, and replay run on the same host. The filter
+consults this machine's filesystem (realpath, exists, isfile, isdir) to
+follow symlinks and tell regular files from directories, so it must run
+on the capture host while the traced files are still in place. Running
+it elsewhere can resolve the same trace differently.
 """
 
 import argparse
 import bisect
 import json
 import os
+import sys
 from collections import defaultdict, deque
 
 EXIT_FD = 4294967295       # -1 cast to uint32
@@ -43,6 +50,8 @@ AT_FDCWD = -100
 AT_FDCWD_U32 = 4294967196  # AT_FDCWD as the monitor prints it (%u)
 O_DIRECTORY = 0o200000     # x86-64 open(2) flag values, as in the monitor
 O_PATH = 0o10000000
+O_ACCMODE = 0o3
+O_WRONLY = 0o1
 FAULT_MAJOR_NR = 1025      # major file-backed fault; carries the basename
 FAULT_READAHEAD_NR = 1026  # pages a fault read ahead; replayable
 FAULT_WITNESS_NRS = {1025, 1027, 1028}  # capture-only records
@@ -195,7 +204,7 @@ def filter_log(input_file, output_file, target_process=None, target_pid=None,
     # Readahead file resolution, built from openat/close as they stream
     # past so a readahead resolves against what was open at that point.
     fault_index = index_major_faults(data)
-    open_fds = defaultdict(dict)       # pid -> {cap_fd: (names, path)}
+    open_fds = defaultdict(dict)       # pid -> {cap_fd: (names, path, readable)}
     dir_fds = defaultdict(dict)        # pid -> {cap_fd: directory path}
     opened_paths = defaultdict(dict)   # pid -> {basename: set of paths}
     opened_any = defaultdict(set)      # basename -> set of paths, any pid
@@ -207,6 +216,7 @@ def filter_log(input_file, output_file, target_process=None, target_pid=None,
     ra_unresolved = 0
     ra_ambiguous = 0
     witness_dropped = 0
+    major_faults = 0
 
     for idx, r in enumerate(data):
         nr = r.get("syscall_nr")
@@ -214,6 +224,8 @@ def filter_log(input_file, output_file, target_process=None, target_pid=None,
 
         if nr in FAULT_WITNESS_NRS:
             witness_dropped += 1
+            if nr == FAULT_MAJOR_NR:
+                major_faults += 1
             continue
 
         if nr == FAULT_READAHEAD_NR:
@@ -236,13 +248,18 @@ def filter_log(input_file, output_file, target_process=None, target_pid=None,
             # matches exactly one candidate. Paths opened earlier stay
             # candidates after their fd closes: an mmap outlives close(),
             # so the fault may still be on that file.
-            fd_cands = [(cap_fd, path) for cap_fd, (names, path)
-                        in open_fds[pid].items() if name in names]
-            candidates = {path or ("fd", cap_fd) for cap_fd, path in fd_cands}
+            live_matches = [(cap_fd, path, readable)
+                            for cap_fd, (names, path, readable)
+                            in open_fds[pid].items() if name in names]
+            fd_cands = [(cap_fd, path) for cap_fd, path, readable
+                        in live_matches if readable]
+            candidates = {path or ("fd", cap_fd)
+                          for cap_fd, path, _readable in live_matches}
             candidates.update(opened_paths[pid].get(name, ()))
             if not candidates:
                 candidates = opened_any.get(name, set())
 
+            candidate = next(iter(candidates), None)
             if len(candidates) > 1:
                 ra_ambiguous += 1
             elif fd_cands:
@@ -250,8 +267,8 @@ def filter_log(input_file, output_file, target_process=None, target_pid=None,
                 r["fd"] = cap_fd
                 r["filename"] = path or ""
                 ra_by_fd += 1
-            elif candidates:
-                r["filename"] = next(iter(candidates))
+            elif isinstance(candidate, str):
+                r["filename"] = candidate
                 ra_by_path += 1
             else:
                 ra_unresolved += 1
@@ -291,7 +308,8 @@ def filter_log(input_file, output_file, target_process=None, target_pid=None,
                     dir_fds[pid][cap_fd] = path
                 elif can_back_mapping(r, path):
                     names = path_names(path or r.get("filename", ""))
-                    open_fds[pid][cap_fd] = (names, path)
+                    access_mode = (r.get("open_flags_hex") or 0) & O_ACCMODE
+                    open_fds[pid][cap_fd] = (names, path, access_mode != O_WRONLY)
                     if path:
                         for name in names:
                             opened_paths[pid].setdefault(name, set()).add(path)
@@ -371,6 +389,11 @@ def filter_log(input_file, output_file, target_process=None, target_pid=None,
     print(f"[filter] writes emitted unreg fd  : {emitted_unregistered}")
     print(f"[filter] late deferred emitted    : {late_deferred}")
     print(f"[filter] fault witnesses dropped  : {witness_dropped}")
+    if major_faults and not (ra_named or ra_joined or ra_no_name):
+        print(f"[filter] warning: {major_faults} major fault record(s) (1025) "
+              "but no readahead records (1026); replay will not reproduce "
+              "fault-driven reads. This can happen on XFS, where the "
+              "readahead hook is disabled.", file=sys.stderr)
     print(f"[filter] readahead named by record: {ra_named}")
     print(f"[filter] readahead named by fault : {ra_joined}")
     print(f"[filter] readahead with no name   : {ra_no_name}")
